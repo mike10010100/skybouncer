@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] - 2026-11-28
+
+### Changed
+
+- **Grouped Cargo Dependabot & CI Bot Exemption (`.github/dependabot.yml`, `.github/workflows/ci.yml`)**:
+  - Grouped Cargo Dependabot updates into `rust-dependencies` (`patterns: ["*"]`) and ignored `parking_lot >= 0.13.0` to preserve `skybouncer`'s MSRV (`1.89`).
+  - Exempted `dependabot[bot]` PRs from `version-bump-check` (while keeping all Rust lint, MSRV, test, coverage, mutation, `cargo-deny`, and `cargo-audit` gates enforced).
+
 ## [0.3.8] - 2026-11-28
 
 ### Added
