@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
     steps:
       - name: Checkout repository with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -222,6 +222,7 @@ jobs:
       - name: Verify All Parallel Quality Gate Jobs Succeeded
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_ACTOR: ${{ github.actor }}
           VERSION_RESULT: ${{ needs.version-bump-check.result }}
           LINT_RESULT: ${{ needs.lint-and-audit.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
@@ -237,11 +238,11 @@ jobs:
           echo "docker-smoke      : ${DOCKER_RESULT}"
           echo "coverage-and-tests: ${COV_RESULT}"
           echo "mutants-smoke     : ${MUTANTS_RESULT}"
-          if [[ "${EVENT_NAME}" == "pull_request" && "${VERSION_RESULT}" != "success" ]]; then
+          if [[ "${EVENT_NAME}" == "pull_request" && "${PR_ACTOR}" != "dependabot[bot]" && "${VERSION_RESULT}" != "success" ]]; then
             echo "::error::version-bump-check failed (${VERSION_RESULT})"
             exit 1
           fi
-          if [[ "${EVENT_NAME}" != "pull_request" && "${VERSION_RESULT}" != "success" && "${VERSION_RESULT}" != "skipped" ]]; then
+          if [[ ( "${EVENT_NAME}" != "pull_request" || "${PR_ACTOR}" == "dependabot[bot]" ) && "${VERSION_RESULT}" != "success" && "${VERSION_RESULT}" != "skipped" ]]; then
             echo "::error::version-bump-check failed (${VERSION_RESULT})"
             exit 1
           fi
