@@ -384,6 +384,7 @@ async fn run_cli_status_with_populated_stats_and_shadow_mode() {
         gate_bypassed_follower: 15,
         eval_queue_enqueued: 30,
         eval_queue_processed: 25,
+        eval_queue_depth: 5,
         ..Default::default()
     };
     Mock::given(method("GET"))

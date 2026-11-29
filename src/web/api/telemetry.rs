@@ -143,9 +143,7 @@ pub async fn get_prometheus_metrics(State(state): State<ApiState>, headers: Head
     let protected_count = state.engine.protected_dids().len();
     let tenant_count = state.engine.tenant_registry().count().unwrap_or(0);
     let dry_run = if state.engine.is_dry_run() { 1 } else { 0 };
-    let queue_depth = stats
-        .eval_queue_enqueued
-        .saturating_sub(stats.eval_queue_processed);
+    let queue_depth = stats.eval_queue_depth;
 
     let mut out = String::with_capacity(4096);
     use std::fmt::Write;

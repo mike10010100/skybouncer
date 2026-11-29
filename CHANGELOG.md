@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.10] - 2026-11-29
+
+### Fixed
+
+- **Evaluation Queue Depth & Fast-Action Accounting (`src/engine/{mod,accessors,processing,lifecycle}.rs`, `src/web/api/telemetry.rs`, `src/app.rs`, `assets/dashboard.js`)**:
+  - Incremented `eval_queue_processed` in `fast_action_worker` upon completing deferred `eval_cache` hits and heuristic regex matches, preventing permanent `+1` phantom backlog leaks per fast-path action.
+  - Added a dedicated, non-persisted live `eval_queue_depth` gauge (`EngineStats::eval_queue_depth` / `EngineStatsSnapshot::eval_queue_depth`) maintained via pre-enqueue increments with overflow/closed rollbacks, RAII `QueueDepthGuard` drops across both background workers, and closed-channel drain on shutdown, always resetting to `0` across restarts (`persist_stats` and `EngineStats::from_snapshot`).
+  - Updated `/metrics` (`skybouncer_eval_queue_depth`), `skybouncer status` (`Queue Backlog`), and the web dashboard (`assets/dashboard.js`) to report live `eval_queue_depth` rather than the persisted cumulative difference `eval_queue_enqueued - eval_queue_processed`.
+
 ## [0.3.9] - 2026-11-28
 
 ### Changed

@@ -1,5 +1,15 @@
 use super::*;
 
+/// RAII guard that decrements [`EngineStats::eval_queue_depth`] when an in-flight
+/// background queue task completes or is aborted during shutdown.
+struct QueueDepthGuard(Arc<EngineStats>);
+
+impl Drop for QueueDepthGuard {
+    fn drop(&mut self) {
+        self.0.decrement_eval_queue_depth();
+    }
+}
+
 impl SkybouncerEngine {
     /// Runs the pipeline event processing loop reading from `rx` until cancelled.
     ///
@@ -58,12 +68,14 @@ impl SkybouncerEngine {
                 };
                 let eng = eval_engine.clone();
                 let task_cancel = eval_cancel.clone();
+                let depth_guard = QueueDepthGuard(Arc::clone(&eng.stats));
                 active_evals.spawn(async move {
                     let _permit = permit;
                     let res = eng.evaluate_candidate_queued(candidate, &task_cancel).await;
+                    drop(depth_guard);
                     eng.stats
                         .eval_queue_processed
-                        .fetch_add(1, Ordering::Relaxed);
+                        .fetch_add(1, Ordering::Release);
                     if let Err(e) = res {
                         warn!(error = %e, "Background candidate evaluation failed");
                     }
@@ -72,6 +84,12 @@ impl SkybouncerEngine {
                 while let Some(res) = active_evals.try_join_next() {
                     let _ = res;
                 }
+            }
+
+            // Close and discard un-dequeued items buffered on shutdown so live depth drops cleanly.
+            eval_rx.close();
+            while eval_rx.recv().await.is_some() {
+                eval_engine.stats.decrement_eval_queue_depth();
             }
 
             // Drain remaining active in-flight evaluations
@@ -112,12 +130,17 @@ impl SkybouncerEngine {
                     }
                 };
                 let eng = action_engine.clone();
+                let depth_guard = QueueDepthGuard(Arc::clone(&eng.stats));
                 active_actions.spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = eng
+                    let res = eng
                         .execute_deferred_action(interaction, verdict, is_heuristic)
-                        .await
-                    {
+                        .await;
+                    drop(depth_guard);
+                    eng.stats
+                        .eval_queue_processed
+                        .fetch_add(1, Ordering::Release);
+                    if let Err(e) = res {
                         warn!(error = %e, "Background fast-path PDS action failed");
                     }
                 });
@@ -125,6 +148,12 @@ impl SkybouncerEngine {
                 while let Some(res) = active_actions.try_join_next() {
                     let _ = res;
                 }
+            }
+
+            // Close and discard un-dequeued items buffered on shutdown so live depth drops cleanly.
+            fast_action_rx.close();
+            while fast_action_rx.recv().await.is_some() {
+                action_engine.stats.decrement_eval_queue_depth();
             }
 
             while let Some(res) = active_actions.join_next().await {

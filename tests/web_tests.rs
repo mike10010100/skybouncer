@@ -2086,6 +2086,15 @@ async fn test_prometheus_metrics_endpoint() {
         .stats()
         .gate_bypassed_self
         .fetch_add(5, std::sync::atomic::Ordering::Relaxed);
+    // Simulate historical enqueued/processed drift from prior restarts while live queue is idle.
+    engine
+        .stats()
+        .eval_queue_enqueued
+        .fetch_add(50, std::sync::atomic::Ordering::Relaxed);
+    engine
+        .stats()
+        .eval_queue_processed
+        .fetch_add(30, std::sync::atomic::Ordering::Relaxed);
 
     // 1. Test GET /metrics (standard root endpoint)
     let req = Request::builder()
@@ -2126,7 +2135,11 @@ async fn test_prometheus_metrics_endpoint() {
     assert!(body.contains("skybouncer_enrolled_tenants"));
     assert!(body.contains("skybouncer_build_info{version="));
 
-    // 2. Test GET /api/metrics (nested API route)
+    // 2. Test GET /api/metrics (nested API route) with live non-zero queue depth
+    engine
+        .stats()
+        .eval_queue_depth
+        .fetch_add(4, std::sync::atomic::Ordering::AcqRel);
     let req_api = Request::builder()
         .uri("/api/metrics")
         .method("GET")
@@ -2143,6 +2156,11 @@ async fn test_prometheus_metrics_endpoint() {
             .and_then(|v| v.to_str().ok()),
         Some("text/plain; version=0.0.4; charset=utf-8")
     );
+    let bytes_api = axum::body::to_bytes(resp_api.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body_api = String::from_utf8(bytes_api.to_vec()).unwrap();
+    assert!(body_api.contains("skybouncer_eval_queue_depth 4"));
 }
 
 // =============================================================================

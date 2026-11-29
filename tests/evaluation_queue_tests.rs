@@ -512,6 +512,10 @@ async fn test_queue_holds_and_retries_candidates_while_classifier_offline_then_d
         offline_stats.eval_queue_processed, 0,
         "No candidates should be dropped/completed while classifier is offline"
     );
+    assert_eq!(
+        offline_stats.eval_queue_depth, 3,
+        "Live queue depth must reflect all 3 held/buffered candidates while offline"
+    );
     assert!(
         offline_stats.errors_encountered >= 1,
         "Transient outage errors must be recorded while retrying"
@@ -531,6 +535,7 @@ async fn test_queue_holds_and_retries_candidates_while_classifier_offline_then_d
     let final_stats = engine.stats().snapshot();
     assert_eq!(final_stats.eval_queue_enqueued, 3);
     assert_eq!(final_stats.eval_queue_processed, 3);
+    assert_eq!(final_stats.eval_queue_depth, 0);
     assert_eq!(
         final_stats.bounces_executed, 3,
         "All 3 queued candidates must be evaluated and bounced once classifier recovers"
@@ -1160,4 +1165,218 @@ async fn test_pr2_engine_tier2_image_escalation_and_rubric_below_threshold_stats
     assert_eq!(stats.tier2_evaluations, 1);
     assert_eq!(stats.tier2_image_escalations, 1);
     assert_eq!(stats.bounces_skipped_rubric, 1);
+}
+
+#[tokio::test]
+async fn test_fast_action_worker_increments_processed_and_drains_queue_depth() {
+    use skybouncer::classifier::{MockClassifier, Verdict};
+
+    let pds = MockPdsServer::start().await;
+    let cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let follow_graph = Arc::new(FollowGraph::new());
+    let gate = Arc::new(NonFollowedGate::new(Arc::clone(&follow_graph)));
+
+    let rubric = RuleRubric::new("Block spam", Sensitivity::Medium);
+    let modlist_manager = Arc::new(
+        ModListManager::from_shared_cache(Arc::clone(&cache))
+            .with_rubric(rubric.clone())
+            .with_dry_run(true),
+    );
+    let pds_client = Arc::new(pds.pds_client("did:plc:alice"));
+    let classifier: Arc<dyn skybouncer::classifier::Classifier> =
+        Arc::new(MockClassifier::new(Verdict::Permitted {
+            confidence: Some(0.99),
+            reason: "unused fallback".to_string(),
+        }));
+
+    // Pre-seed evaluation TTL cache for post 1 so it routes through fast_action_worker.
+    let cached_post_uri = "at://did:plc:cached_author/app.bsky.feed.post/cached_rkey_1";
+    let eval_cache_key = format!("{cached_post_uri}:did:plc:alice");
+    cache
+        .set_evaluation(
+            &eval_cache_key,
+            "did:plc:cached_author",
+            &Verdict::Permitted {
+                confidence: Some(0.99),
+                reason: "cached benign".to_string(),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+    let mut protected_dids = HashSet::new();
+    protected_dids.insert("did:plc:alice".to_string());
+
+    let config = SkybouncerConfig::new(protected_dids, rubric)
+        .with_enable_heuristic_prefilter(true)
+        .with_evaluation_queue_capacity(16)
+        .with_evaluation_concurrency(1)
+        .with_dry_run(true);
+
+    let engine = SkybouncerEngine::new(
+        config,
+        follow_graph,
+        gate,
+        classifier,
+        modlist_manager,
+        pds_client,
+    )
+    .expect("fast action worker test engine");
+
+    let (commit_tx, commit_rx) = tokio::sync::mpsc::channel(32);
+    let cancel = CancellationToken::new();
+
+    let mut join_set = JoinSet::new();
+    let eng_clone = engine.clone();
+    let cancel_clone = cancel.clone();
+    join_set.spawn(async move { eng_clone.run(commit_rx, cancel_clone).await });
+
+    // 1. Evaluation TTL cache hit -> fast_action_worker (is_heuristic = false)
+    let cached_commit = make_reply_commit(
+        "did:plc:cached_author",
+        "did:plc:alice",
+        "cached_rkey_1",
+        "root_1",
+        "hello there",
+    );
+    // 2. Heuristic regex pre-filter violation -> fast_action_worker (is_heuristic = true)
+    let heuristic_commit = make_reply_commit(
+        "did:plc:heuristic_spammer",
+        "did:plc:alice",
+        "heuristic_rkey_1",
+        "root_1",
+        "claim free airdrop now!",
+    );
+
+    commit_tx.send(cached_commit).await.unwrap();
+    commit_tx.send(heuristic_commit).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let s = engine.stats().snapshot();
+        if s.eval_queue_processed >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mid_stats = engine.stats().snapshot();
+    assert_eq!(mid_stats.eval_cache_hits, 1);
+    assert_eq!(mid_stats.heuristic_violations, 1);
+    assert_eq!(mid_stats.eval_queue_enqueued, 2);
+    assert_eq!(
+        mid_stats.eval_queue_processed, 2,
+        "fast_action_worker must increment eval_queue_processed for both cache hits and heuristic matches"
+    );
+    assert_eq!(
+        mid_stats.eval_queue_depth, 0,
+        "live eval_queue_depth must return to 0 after fast_action_worker completes"
+    );
+
+    cancel.cancel();
+    SkybouncerEngine::drain_and_shutdown(&mut join_set, &cancel, Duration::from_secs(2))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_queue_depth_clears_on_shutdown_with_buffered_candidates_and_persist_zeroes_depth() {
+    let pds = MockPdsServer::start().await;
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/classify"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock_server)
+        .await;
+
+    let cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let follow_graph = Arc::new(FollowGraph::new());
+    let gate = Arc::new(NonFollowedGate::new(Arc::clone(&follow_graph)));
+
+    let rubric = RuleRubric::new("Block spam", Sensitivity::Medium);
+    let modlist_manager = Arc::new(
+        ModListManager::from_shared_cache(Arc::clone(&cache))
+            .with_rubric(rubric.clone())
+            .with_dry_run(true),
+    );
+    let pds_client = Arc::new(pds.pds_client("did:plc:alice"));
+    let jev_cfg = JevConfig {
+        base_url: mock_server.uri(),
+        api_key: None,
+        model: "test-model".to_string(),
+        timeout: Duration::from_secs(2),
+        max_retries: 0,
+        supports_images: false,
+    };
+    let classifier = Arc::new(JevClassifier::new(jev_cfg, rubric.clone()).unwrap());
+
+    let mut protected_dids = HashSet::new();
+    protected_dids.insert("did:plc:alice".to_string());
+
+    let config = SkybouncerConfig::new(protected_dids, rubric)
+        .with_evaluation_queue_capacity(16)
+        .with_evaluation_concurrency(1)
+        .with_hold_queue_on_classifier_unavailable(true)
+        .with_classifier_retry_backoff(Duration::from_secs(5))
+        .with_dry_run(true);
+
+    let engine = SkybouncerEngine::new(
+        config,
+        follow_graph,
+        gate,
+        classifier,
+        modlist_manager,
+        pds_client,
+    )
+    .expect("shutdown depth test engine");
+
+    let (commit_tx, commit_rx) = tokio::sync::mpsc::channel(32);
+    let cancel = CancellationToken::new();
+
+    let mut join_set = JoinSet::new();
+    let eng_clone = engine.clone();
+    let cancel_clone = cancel.clone();
+    join_set.spawn(async move { eng_clone.run(commit_rx, cancel_clone).await });
+
+    for i in 0..3 {
+        let commit = make_reply_commit(
+            &format!("did:plc:buffered_author_{i}"),
+            "did:plc:alice",
+            &format!("buffered_post_{i}"),
+            "root_1",
+            "pending during outage before shutdown",
+        );
+        commit_tx.send(commit).await.unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if engine.stats().snapshot().eval_queue_enqueued >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While running with 3 held/buffered items, live depth is 3, and persist_stats zeroes it on disk.
+    assert_eq!(engine.stats().snapshot().eval_queue_depth, 3);
+    engine.persist_stats().unwrap();
+    let persisted: skybouncer::engine::EngineStatsSnapshot = cache
+        .load_dashboard_stats()
+        .unwrap()
+        .expect("persisted stats");
+    assert_eq!(persisted.eval_queue_depth, 0);
+
+    // Cancel while items are still buffered and held; shutdown must drop live depth back to 0.
+    cancel.cancel();
+    SkybouncerEngine::drain_and_shutdown(&mut join_set, &cancel, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let final_stats = engine.stats().snapshot();
+    assert_eq!(final_stats.eval_queue_enqueued, 3);
+    assert_eq!(
+        final_stats.eval_queue_depth, 0,
+        "un-dequeued and cancelled items must release live eval_queue_depth on shutdown"
+    );
 }

@@ -695,6 +695,11 @@ pub struct EngineStats {
     pub eval_queue_processed: AtomicU64,
     /// Candidate interactions dropped due to evaluation queue capacity saturation.
     pub eval_queue_overflows: AtomicU64,
+    /// Live number of candidate interactions currently buffered or in flight across background evaluation queues.
+    ///
+    /// Unlike cumulative lifetime counters, this gauge is never restored across restarts and
+    /// always starts at `0` when the process boots.
+    pub eval_queue_depth: AtomicU64,
     /// Evaluations dropped due to Tier-4 per-user evaluation rate limits.
     pub rate_limited_evaluations: AtomicU64,
     /// Candidates enriched with author profile and parent post context.
@@ -732,7 +737,9 @@ pub struct EngineStats {
 impl EngineStats {
     /// Reconstructs live counters from a previously captured snapshot.
     ///
-    /// Used to restore cumulative telemetry across process restarts.
+    /// Used to restore cumulative telemetry across process restarts. Ephemeral
+    /// in-memory gauges such as [`Self::eval_queue_depth`] are always reset to `0`
+    /// because background channels start empty on boot.
     #[must_use]
     pub fn from_snapshot(snapshot: &EngineStatsSnapshot) -> Self {
         Self {
@@ -756,6 +763,7 @@ impl EngineStats {
             eval_queue_enqueued: AtomicU64::new(snapshot.eval_queue_enqueued),
             eval_queue_processed: AtomicU64::new(snapshot.eval_queue_processed),
             eval_queue_overflows: AtomicU64::new(snapshot.eval_queue_overflows),
+            eval_queue_depth: AtomicU64::new(0),
             rate_limited_evaluations: AtomicU64::new(snapshot.rate_limited_evaluations),
             context_enrichments: AtomicU64::new(snapshot.context_enrichments),
             violations_detected: AtomicU64::new(snapshot.violations_detected),
@@ -799,8 +807,9 @@ impl EngineStats {
                 .tier2_uncertainty_escalations
                 .load(Ordering::Relaxed),
             eval_queue_enqueued: self.eval_queue_enqueued.load(Ordering::Relaxed),
-            eval_queue_processed: self.eval_queue_processed.load(Ordering::Relaxed),
+            eval_queue_processed: self.eval_queue_processed.load(Ordering::Acquire),
             eval_queue_overflows: self.eval_queue_overflows.load(Ordering::Relaxed),
+            eval_queue_depth: self.eval_queue_depth.load(Ordering::Acquire),
             rate_limited_evaluations: self.rate_limited_evaluations.load(Ordering::Relaxed),
             context_enrichments: self.context_enrichments.load(Ordering::Relaxed),
             violations_detected: self.violations_detected.load(Ordering::Relaxed),
@@ -817,6 +826,22 @@ impl EngineStats {
             defensive_signals_observed: self.defensive_signals_observed.load(Ordering::Relaxed),
             threadgates_applied: self.threadgates_applied.load(Ordering::Relaxed),
             postgate_detaches_applied: self.postgate_detaches_applied.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Decrements [`Self::eval_queue_depth`] saturating at zero.
+    pub fn decrement_eval_queue_depth(&self) {
+        let mut cur = self.eval_queue_depth.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.eval_queue_depth.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
         }
     }
 }
@@ -870,6 +895,9 @@ pub struct EngineStatsSnapshot {
     pub eval_queue_processed: u64,
     /// Candidate interactions dropped due to evaluation queue capacity saturation.
     pub eval_queue_overflows: u64,
+    /// Live number of candidate interactions currently buffered or in flight across background evaluation queues.
+    #[serde(default)]
+    pub eval_queue_depth: u64,
     /// Evaluations dropped due to Tier-4 per-user evaluation rate limits.
     pub rate_limited_evaluations: u64,
     /// Candidates enriched with author profile and parent post context.
@@ -1901,6 +1929,43 @@ mod tests {
 
         let restored = load_persisted_stats(&cache);
         assert_eq!(restored.snapshot(), snapshot);
+    }
+
+    #[test]
+    fn test_load_persisted_stats_resets_ephemeral_queue_depth() {
+        let cache = DeduplicationCache::open_in_memory().unwrap();
+
+        let snapshot = EngineStatsSnapshot {
+            eval_queue_enqueued: 3_995,
+            eval_queue_processed: 3_975,
+            eval_queue_depth: 20,
+            ..Default::default()
+        };
+        cache.save_dashboard_stats(&snapshot).unwrap();
+
+        let restored = load_persisted_stats(&cache).snapshot();
+        assert_eq!(restored.eval_queue_enqueued, 3_995);
+        assert_eq!(restored.eval_queue_processed, 3_975);
+        assert_eq!(
+            restored.eval_queue_depth, 0,
+            "ephemeral in-memory queue depth must always reset to 0 on restart"
+        );
+    }
+
+    #[test]
+    fn test_decrement_eval_queue_depth_saturates_at_zero() {
+        let stats = EngineStats::default();
+        stats.decrement_eval_queue_depth();
+        assert_eq!(stats.snapshot().eval_queue_depth, 0);
+
+        stats.eval_queue_depth.fetch_add(2, Ordering::AcqRel);
+        assert_eq!(stats.snapshot().eval_queue_depth, 2);
+        stats.decrement_eval_queue_depth();
+        assert_eq!(stats.snapshot().eval_queue_depth, 1);
+        stats.decrement_eval_queue_depth();
+        assert_eq!(stats.snapshot().eval_queue_depth, 0);
+        stats.decrement_eval_queue_depth();
+        assert_eq!(stats.snapshot().eval_queue_depth, 0);
     }
 
     #[test]

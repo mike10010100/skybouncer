@@ -145,7 +145,7 @@ pub async fn run_cli_status(args: &[String]) -> Result<(), SkybouncerError> {
         "  Dedup Cache Hits:           {}",
         cli::format_number(s.dedup_cache_hits)
     );
-    let queue_backlog = s.eval_queue_enqueued.saturating_sub(s.eval_queue_processed);
+    let queue_backlog = s.eval_queue_depth;
     println!(
         "  Queue Backlog:              {}",
         cli::format_number(queue_backlog)
