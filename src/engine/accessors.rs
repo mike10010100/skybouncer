@@ -220,7 +220,9 @@ impl SkybouncerEngine {
     /// # Errors
     /// Returns [`SkybouncerError`] if the snapshot cannot be serialized or written.
     pub fn persist_stats(&self) -> Result<(), SkybouncerError> {
-        let snapshot = self.stats.snapshot();
+        let mut snapshot = self.stats.snapshot();
+        // Ephemeral in-memory queue depth is never carried across restarts.
+        snapshot.eval_queue_depth = 0;
         self.cache.save_dashboard_stats(&snapshot)
     }
 

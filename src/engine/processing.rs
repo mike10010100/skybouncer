@@ -451,6 +451,7 @@ impl SkybouncerEngine {
                 is_heuristic,
             } => {
                 if let Some(action_tx) = fast_action_tx {
+                    self.stats.eval_queue_depth.fetch_add(1, Ordering::AcqRel);
                     match action_tx.try_send((interaction, verdict, is_heuristic)) {
                         Ok(()) => {
                             self.stats
@@ -463,6 +464,7 @@ impl SkybouncerEngine {
                             });
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
+                            self.stats.decrement_eval_queue_depth();
                             self.stats
                                 .eval_queue_overflows
                                 .fetch_add(1, Ordering::Relaxed);
@@ -478,6 +480,7 @@ impl SkybouncerEngine {
                             });
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
+                            self.stats.decrement_eval_queue_depth();
                             return Err(SkybouncerError::Ingestion(
                                 "Fast-action queue channel closed".to_string(),
                             ));
@@ -489,6 +492,7 @@ impl SkybouncerEngine {
         }
 
         // Enqueue candidate for background evaluation
+        self.stats.eval_queue_depth.fetch_add(1, Ordering::AcqRel);
         match eval_tx.try_send(interaction) {
             Ok(()) => {
                 self.stats
@@ -506,6 +510,7 @@ impl SkybouncerEngine {
                 })
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                self.stats.decrement_eval_queue_depth();
                 self.stats
                     .eval_queue_overflows
                     .fetch_add(1, Ordering::Relaxed);
@@ -521,6 +526,7 @@ impl SkybouncerEngine {
                 })
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.stats.decrement_eval_queue_depth();
                 warn!("Evaluation queue channel closed");
                 Err(SkybouncerError::Ingestion(
                     "Evaluation queue channel closed".to_string(),

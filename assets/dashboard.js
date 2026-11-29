@@ -367,7 +367,9 @@ async function fetchStatus() {
     const enqueued = data.stats.eval_queue_enqueued || 0;
     const processed = data.stats.eval_queue_processed || 0;
     const overflows = data.stats.eval_queue_overflows || 0;
-    const backlog = Math.max(0, enqueued - processed);
+    const backlog = typeof data.stats.eval_queue_depth === "number"
+      ? Math.max(0, data.stats.eval_queue_depth)
+      : Math.max(0, enqueued - processed);
 
     const backlogEl = document.getElementById("kpi-queue-backlog");
     if (backlogEl) backlogEl.innerText = backlog.toLocaleString();
