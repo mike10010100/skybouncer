@@ -337,6 +337,25 @@
           <div id="storms-list" class="storms-list">
             <div class="storms-empty">Checking recent storm telemetry...</div>
           </div>
+
+          <nav id="storms-pagination" class="pagination-bar is-hidden" aria-label="Dogpile storms pagination">
+            <div class="pagination-meta">
+              <span id="storms-page-info" class="pagination-info" aria-live="polite">Showing 0–0 of 0</span>
+              <label class="pagination-size-wrap" for="storms-page-size">
+                <span>Per page</span>
+                <select id="storms-page-size" class="form-input compact-select pagination-size-select">
+                  <option value="5" selected>5</option>
+                  <option value="10">10</option>
+                  <option value="25">25</option>
+                </select>
+              </label>
+            </div>
+            <div class="pagination-btns">
+              <button type="button" class="btn btn-secondary btn-sm" id="storms-prev-btn" disabled>&larr; Prev</button>
+              <div id="storms-pages" class="pagination-pages"></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="storms-next-btn" disabled>Next &rarr;</button>
+            </div>
+          </nav>
         </section>
 
         <!-- Live Audit Feed: Recently Bounced Violators -->
@@ -395,13 +414,25 @@
             </table>
           </div>
 
-          <div id="bounces-pagination" class="pagination-bar is-hidden">
-            <span id="bounces-page-info" class="pagination-info">Showing 0–0 of 0</span>
+          <nav id="bounces-pagination" class="pagination-bar is-hidden" aria-label="Bounced accounts pagination">
+            <div class="pagination-meta">
+              <span id="bounces-page-info" class="pagination-info" aria-live="polite">Showing 0–0 of 0</span>
+              <label class="pagination-size-wrap" for="bounces-page-size">
+                <span>Per page</span>
+                <select id="bounces-page-size" class="form-input compact-select pagination-size-select">
+                  <option value="10" selected>10</option>
+                  <option value="25">25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                </select>
+              </label>
+            </div>
             <div class="pagination-btns">
               <button type="button" class="btn btn-secondary btn-sm" id="bounces-prev-btn" disabled>&larr; Prev</button>
+              <div id="bounces-pages" class="pagination-pages"></div>
               <button type="button" class="btn btn-secondary btn-sm" id="bounces-next-btn" disabled>Next &rarr;</button>
             </div>
-          </div>
+          </nav>
         </section>
 
         <!-- Bluesky DM Companion Quick-Reference -->
@@ -662,6 +693,10 @@
             </div>
           </div>
 
+          <search>
+            <input type="text" id="allowlist-search-input" class="form-input search-input-sm" aria-label="Filter allowlisted accounts by handle, DID, or note" placeholder="Filter allowlist by @handle, DID, or note...">
+          </search>
+
           <div class="table-container" role="region" aria-label="Trusted allowlist" tabindex="0">
             <table>
               <thead>
@@ -679,6 +714,26 @@
               </tbody>
             </table>
           </div>
+
+          <nav id="allowlist-pagination" class="pagination-bar is-hidden" aria-label="Allowlist pagination">
+            <div class="pagination-meta">
+              <span id="allowlist-page-info" class="pagination-info" aria-live="polite">Showing 0–0 of 0</span>
+              <label class="pagination-size-wrap" for="allowlist-page-size">
+                <span>Per page</span>
+                <select id="allowlist-page-size" class="form-input compact-select pagination-size-select">
+                  <option value="10" selected>10</option>
+                  <option value="25">25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                </select>
+              </label>
+            </div>
+            <div class="pagination-btns">
+              <button type="button" class="btn btn-secondary btn-sm" id="allowlist-prev-btn" disabled>&larr; Prev</button>
+              <div id="allowlist-pages" class="pagination-pages"></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="allowlist-next-btn" disabled>Next &rarr;</button>
+            </div>
+          </nav>
         </section>
       </div>
 
@@ -812,13 +867,25 @@
               </table>
             </div>
 
-            <div id="evals-pagination" class="pagination-bar is-hidden">
-              <span id="evals-page-info" class="pagination-info">Showing 0–0 of 0</span>
+            <nav id="evals-pagination" class="pagination-bar is-hidden" aria-label="Evaluation log pagination">
+              <div class="pagination-meta">
+                <span id="evals-page-info" class="pagination-info" aria-live="polite">Showing 0–0 of 0</span>
+                <label class="pagination-size-wrap" for="evals-page-size">
+                  <span>Per page</span>
+                  <select id="evals-page-size" class="form-input compact-select pagination-size-select">
+                    <option value="10" selected>10</option>
+                    <option value="25">25</option>
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                  </select>
+                </label>
+              </div>
               <div class="pagination-btns">
                 <button type="button" class="btn btn-secondary btn-sm" id="evals-prev-btn" disabled>&larr; Prev</button>
+                <div id="evals-pages" class="pagination-pages"></div>
                 <button type="button" class="btn btn-secondary btn-sm" id="evals-next-btn" disabled>Next &rarr;</button>
               </div>
-            </div>
+            </nav>
           </section>
 
           <!-- Multi-Tenant Fleet Administration (Strictly Hidden Unless Admin AND Tucked in Operator Drawer) -->
@@ -859,6 +926,25 @@
                 </tbody>
               </table>
             </div>
+
+            <nav id="tenants-pagination" class="pagination-bar is-hidden" aria-label="Tenant fleet pagination">
+              <div class="pagination-meta">
+                <span id="tenants-page-info" class="pagination-info" aria-live="polite">Showing 0–0 of 0</span>
+                <label class="pagination-size-wrap" for="tenants-page-size">
+                  <span>Per page</span>
+                  <select id="tenants-page-size" class="form-input compact-select pagination-size-select">
+                    <option value="10" selected>10</option>
+                    <option value="25">25</option>
+                    <option value="50">50</option>
+                  </select>
+                </label>
+              </div>
+              <div class="pagination-btns">
+                <button type="button" class="btn btn-secondary btn-sm" id="tenants-prev-btn" disabled>&larr; Prev</button>
+                <div id="tenants-pages" class="pagination-pages"></div>
+                <button type="button" class="btn btn-secondary btn-sm" id="tenants-next-btn" disabled>Next &rarr;</button>
+              </div>
+            </nav>
           </section>
         </div>
       </details>

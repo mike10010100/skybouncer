@@ -74,6 +74,36 @@ impl SkybouncerEngine {
         self.cache.count_bounced_for(protected_did)
     }
 
+    /// Lists recently bounced violators filtered by an optional protected user DID and
+    /// case-insensitive search substring (`query`) with pagination.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Config`] if `protected_did` is `Some` and empty/whitespace,
+    /// or [`SkybouncerError::Database`] if SQLite query fails.
+    pub fn list_recent_bounces_filtered(
+        &self,
+        protected_did: Option<&str>,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::modlist::BouncedUser>, SkybouncerError> {
+        self.cache
+            .list_recent_bounces_filtered(protected_did, query, limit, offset)
+    }
+
+    /// Counts bounced violators matching an optional `protected_did` and search substring `query`.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Config`] if `protected_did` is `Some` and empty/whitespace,
+    /// or [`SkybouncerError::Database`] if SQLite query fails.
+    pub fn count_bounced_filtered(
+        &self,
+        protected_did: Option<&str>,
+        query: &str,
+    ) -> Result<usize, SkybouncerError> {
+        self.cache.count_bounced_filtered(protected_did, query)
+    }
+
     /// Pardons an account by deleting its listitems from the PDS and purging the cache.
     ///
     /// # Errors

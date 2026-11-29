@@ -79,12 +79,51 @@ let guestSimInFlight = false;
 let simInFlight = false;
 let toastTimer = null;
 let filterBouncesTimer = null;
+let filterAllowlistTimer = null;
 
-const PAGE_SIZE = 50;
+const DEFAULT_PAGE_SIZE = 10;
+const DEFAULT_STORMS_PAGE_SIZE = 5;
+const TABLE_PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
+const TENANTS_PAGE_SIZE_OPTIONS = [10, 25, 50];
+const STORMS_PAGE_SIZE_OPTIONS = [5, 10, 25];
+
+function loadSavedPageSize(key, defaultSize, allowed) {
+  try {
+    const raw = Number(localStorage.getItem(`skybouncer_page_size_${key}`));
+    if (Number.isInteger(raw) && allowed.includes(raw)) return raw;
+  } catch (_) {
+    // Ignore storage quota / private mode failures
+  }
+  return defaultSize;
+}
+
+function savePageSize(key, size) {
+  try {
+    localStorage.setItem(`skybouncer_page_size_${key}`, String(size));
+  } catch (_) {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+let bouncesPageSize = loadSavedPageSize("bounces", DEFAULT_PAGE_SIZE, TABLE_PAGE_SIZE_OPTIONS);
 let bouncesOffset = 0;
 let bouncesTotal = 0;
+
+let allowlistPageSize = loadSavedPageSize("allowlist", DEFAULT_PAGE_SIZE, TABLE_PAGE_SIZE_OPTIONS);
+let allowlistOffset = 0;
+let allowlistFilteredTotal = 0;
+let allAllowlistEntries = [];
+
+let evalsPageSize = loadSavedPageSize("evals", DEFAULT_PAGE_SIZE, TABLE_PAGE_SIZE_OPTIONS);
 let evalsOffset = 0;
 let evalsTotal = 0;
+
+let tenantsPageSize = loadSavedPageSize("tenants", DEFAULT_PAGE_SIZE, TENANTS_PAGE_SIZE_OPTIONS);
+let tenantsOffset = 0;
+let allAdminTenants = [];
+
+let stormsPageSize = loadSavedPageSize("storms", DEFAULT_STORMS_PAGE_SIZE, STORMS_PAGE_SIZE_OPTIONS);
+let stormsOffset = 0;
 
 const loaderControllers = {
   bounces: null,
@@ -1122,6 +1161,7 @@ let allBounces = [];
 
 function onBouncesScopeChange() {
   bouncesOffset = 0;
+  stormsOffset = 0;
   const scopeSelect = document.getElementById("bounces-scope-select");
   const scope = scopeSelect ? scopeSelect.value : "mine";
   const titleEl = document.getElementById("bounces-card-title");
@@ -1147,27 +1187,18 @@ function onBouncesScopeChange() {
 
 function scheduleFilterBounces() {
   if (filterBouncesTimer) clearTimeout(filterBouncesTimer);
-  filterBouncesTimer = setTimeout(filterBounces, 150);
+  filterBouncesTimer = setTimeout(() => {
+    bouncesOffset = 0;
+    loadBounces();
+  }, 220);
 }
 
-function filterBounces() {
-  const query = (document.getElementById("bounces-search-input")?.value || "").toLowerCase().trim();
-  if (!query) {
-    renderBouncesList(allBounces);
-    return;
-  }
-  const filtered = allBounces.filter(b => {
-    const handle = b.handle || didHandleCache.get(b.subject_did) || "";
-    const targetHandle = b.protected_handle || didHandleCache.get(b.protected_did) || "";
-    return (b.subject_did && b.subject_did.toLowerCase().includes(query)) ||
-           (handle && handle.toLowerCase().includes(query)) ||
-           (b.protected_did && b.protected_did.toLowerCase().includes(query)) ||
-           (targetHandle && targetHandle.toLowerCase().includes(query)) ||
-           (b.category && b.category.toLowerCase().includes(query)) ||
-           (b.reason && b.reason.toLowerCase().includes(query)) ||
-           (b.post_text && b.post_text.toLowerCase().includes(query));
-  });
-  renderBouncesList(filtered);
+function scheduleFilterAllowlist() {
+  if (filterAllowlistTimer) clearTimeout(filterAllowlistTimer);
+  filterAllowlistTimer = setTimeout(() => {
+    allowlistOffset = 0;
+    renderAllowlistPage();
+  }, 150);
 }
 
 function renderTableError(tbody, colSpan, message, retryTarget) {
@@ -1184,28 +1215,169 @@ function renderTableError(tbody, colSpan, message, retryTarget) {
   `;
 }
 
-function updatePaginationBar(barId, infoId, prevId, nextId, total, count, offset) {
+function buildPageWindow(currentPage, totalPages) {
+  if (totalPages <= 7) {
+    const all = [];
+    for (let p = 1; p <= totalPages; p++) all.push(p);
+    return all;
+  }
+  const pages = [1];
+  let start = Math.max(2, currentPage - 1);
+  let end = Math.min(totalPages - 1, currentPage + 1);
+  if (currentPage <= 3) {
+    start = 2;
+    end = 4;
+  } else if (currentPage >= totalPages - 2) {
+    start = totalPages - 3;
+    end = totalPages - 1;
+  }
+  if (start > 2) pages.push("ellipsis");
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (end < totalPages - 1) pages.push("ellipsis");
+  pages.push(totalPages);
+  return pages;
+}
+
+function scrollPaginationCardIntoView(barId) {
+  const bar = document.getElementById(barId);
+  const card = bar ? bar.closest(".card") : null;
+  if (!card) return;
+  const rect = card.getBoundingClientRect();
+  if (rect.top < 72) {
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    card.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  }
+}
+
+function updatePaginationBar({
+  barId,
+  infoId,
+  prevId,
+  nextId,
+  pagesId,
+  sizeId,
+  total,
+  count,
+  offset,
+  pageSize,
+  minShowSize = DEFAULT_PAGE_SIZE
+}) {
   const bar = document.getElementById(barId);
   const info = document.getElementById(infoId);
   const prevBtn = document.getElementById(prevId);
   const nextBtn = document.getElementById(nextId);
+  const pagesEl = pagesId ? document.getElementById(pagesId) : null;
+  const sizeSelect = sizeId ? document.getElementById(sizeId) : null;
   if (!bar) return;
-  if (total <= PAGE_SIZE && offset === 0) {
+
+  if (sizeSelect && String(sizeSelect.value) !== String(pageSize)) {
+    sizeSelect.value = String(pageSize);
+  }
+
+  if (total === 0 || (total <= minShowSize && offset === 0 && pageSize === minShowSize)) {
     setHidden(bar, true);
     return;
   }
   setHidden(bar, false);
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const currentPage = Math.min(totalPages, Math.floor(offset / pageSize) + 1);
+
   if (info) {
     if (total > 0 && count === 0) {
       info.innerText = `0 items on this page (of ${total.toLocaleString()})`;
     } else {
       const start = total === 0 ? 0 : offset + 1;
       const end = Math.min(total, offset + count);
-      info.innerText = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`;
+      const pageSuffix = totalPages > 1 ? ` • Page ${currentPage.toLocaleString()} of ${totalPages.toLocaleString()}` : "";
+      info.innerText = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}${pageSuffix}`;
     }
   }
-  if (prevBtn) prevBtn.disabled = offset <= 0;
-  if (nextBtn) nextBtn.disabled = offset + count >= total;
+
+  if (prevBtn) prevBtn.disabled = currentPage <= 1;
+  if (nextBtn) nextBtn.disabled = currentPage >= totalPages;
+
+  if (pagesEl) {
+    if (totalPages <= 1) {
+      pagesEl.innerHTML = "";
+    } else {
+      const items = buildPageWindow(currentPage, totalPages);
+      pagesEl.innerHTML = items.map(item => {
+        if (item === "ellipsis") {
+          return '<span class="pagination-ellipsis" aria-hidden="true">&hellip;</span>';
+        }
+        const isActive = item === currentPage;
+        const activeClass = isActive ? " active" : "";
+        const ariaCur = isActive ? ' aria-current="page"' : "";
+        return `<button type="button" class="btn btn-secondary btn-sm pagination-page-btn${activeClass}" data-page="${item}" aria-label="Go to page ${item}"${ariaCur}>${item.toLocaleString()}</button>`;
+      }).join("");
+    }
+  }
+}
+
+function wirePaginationControls({
+  key,
+  barId,
+  prevId,
+  nextId,
+  pagesId,
+  sizeId,
+  allowedSizes,
+  getState,
+  setState,
+  onChange
+}) {
+  const prevBtn = document.getElementById(prevId);
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => {
+      const { offset, pageSize } = getState();
+      if (offset <= 0) return;
+      setState({ offset: Math.max(0, offset - pageSize) });
+      onChange();
+      scrollPaginationCardIntoView(barId);
+    });
+  }
+
+  const nextBtn = document.getElementById(nextId);
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      const { offset, pageSize, total } = getState();
+      if (offset + pageSize >= total) return;
+      setState({ offset: offset + pageSize });
+      onChange();
+      scrollPaginationCardIntoView(barId);
+    });
+  }
+
+  const pagesEl = document.getElementById(pagesId);
+  if (pagesEl) {
+    pagesEl.addEventListener("click", (e) => {
+      const btn = e.target.closest(".pagination-page-btn");
+      if (!btn || !btn.dataset.page) return;
+      const targetPage = Number(btn.dataset.page);
+      if (!Number.isInteger(targetPage) || targetPage < 1) return;
+      const { offset, pageSize, total } = getState();
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const clampedPage = Math.min(totalPages, targetPage);
+      const nextOffset = (clampedPage - 1) * pageSize;
+      if (nextOffset === offset) return;
+      setState({ offset: nextOffset });
+      onChange();
+      scrollPaginationCardIntoView(barId);
+    });
+  }
+
+  const sizeSelect = document.getElementById(sizeId);
+  if (sizeSelect) {
+    sizeSelect.value = String(getState().pageSize);
+    sizeSelect.addEventListener("change", () => {
+      const nextSize = Number(sizeSelect.value);
+      if (!Number.isInteger(nextSize) || !allowedSizes.includes(nextSize)) return;
+      savePageSize(key, nextSize);
+      setState({ pageSize: nextSize, offset: 0 });
+      onChange();
+    });
+  }
 }
 
 function renderBouncesList(bounces) {
@@ -1274,10 +1446,11 @@ async function loadBounces() {
   const colSpan = isFleetScope ? 7 : 6;
   const tbody = document.getElementById("bounces-table");
   const targetHeader = document.getElementById("bounces-target-header");
+  const searchQuery = (document.getElementById("bounces-search-input")?.value || "").trim();
   setHidden(targetHeader, !isFleetScope);
 
   try {
-    let url = `/api/bounces?limit=${PAGE_SIZE}&offset=${bouncesOffset}`;
+    let url = `/api/bounces?limit=${bouncesPageSize}&offset=${bouncesOffset}`;
 
     if (currentUser && currentUser.did) {
       if (currentUser.is_admin) {
@@ -1290,9 +1463,13 @@ async function loadBounces() {
         url += `&user_did=${encodeURIComponent(currentUser.did)}`;
       }
     }
+    if (searchQuery) {
+      url += `&q=${encodeURIComponent(searchQuery)}`;
+    }
 
     const res = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
     if (!res.ok) {
+      setHidden(document.getElementById("bounces-pagination"), true);
       if (res.status === 401) {
         if (tbody) {
           tbody.innerHTML = `<tr><td colspan="${colSpan}" class="table-empty-cell">Sign in with Bluesky to view bounced accounts.</td></tr>`;
@@ -1306,10 +1483,17 @@ async function loadBounces() {
     allBounces = Array.isArray(payload) ? payload : (Array.isArray(payload.bounces) ? payload.bounces : []);
     bouncesTotal = Array.isArray(payload) ? allBounces.length : (typeof payload.total === "number" ? payload.total : allBounces.length);
 
-    const tabBouncesEl = document.getElementById("tab-bounces-count");
-    if (tabBouncesEl) tabBouncesEl.innerText = bouncesTotal.toLocaleString();
-    const sumBouncesEl = document.getElementById("summary-bounces-val");
-    if (sumBouncesEl) sumBouncesEl.innerText = bouncesTotal.toLocaleString();
+    if (bouncesOffset > 0 && allBounces.length === 0 && bouncesTotal > 0) {
+      bouncesOffset = Math.max(0, Math.floor((bouncesTotal - 1) / bouncesPageSize) * bouncesPageSize);
+      return loadBounces();
+    }
+
+    if (!searchQuery) {
+      const tabBouncesEl = document.getElementById("tab-bounces-count");
+      if (tabBouncesEl) tabBouncesEl.innerText = bouncesTotal.toLocaleString();
+      const sumBouncesEl = document.getElementById("summary-bounces-val");
+      if (sumBouncesEl) sumBouncesEl.innerText = bouncesTotal.toLocaleString();
+    }
 
     allBounces.forEach(b => {
       if (b.subject_did && b.handle) {
@@ -1319,19 +1503,24 @@ async function loadBounces() {
         didHandleCache.set(b.protected_did, b.protected_handle.replace(/^@/, ""));
       }
     });
-    filterBounces();
-    updatePaginationBar(
-      "bounces-pagination",
-      "bounces-page-info",
-      "bounces-prev-btn",
-      "bounces-next-btn",
-      bouncesTotal,
-      allBounces.length,
-      bouncesOffset
-    );
+    renderBouncesList(allBounces);
+    updatePaginationBar({
+      barId: "bounces-pagination",
+      infoId: "bounces-page-info",
+      prevId: "bounces-prev-btn",
+      nextId: "bounces-next-btn",
+      pagesId: "bounces-pages",
+      sizeId: "bounces-page-size",
+      total: bouncesTotal,
+      count: allBounces.length,
+      offset: bouncesOffset,
+      pageSize: bouncesPageSize,
+      minShowSize: DEFAULT_PAGE_SIZE
+    });
   } catch (e) {
     if (e && e.name === "AbortError") return;
     console.error("Bounces fetch failed", e);
+    setHidden(document.getElementById("bounces-pagination"), true);
     renderTableError(tbody, colSpan, "Network error loading bounced accounts.", "bounces");
   }
 }
@@ -1422,35 +1611,39 @@ async function pardonUser(did, protectedDid, allowlist = false) {
   }
 }
 
-async function loadAllowlist() {
-  const ctrl = startLoaderRequest("allowlist");
+function renderAllowlistPage() {
   const tbody = document.getElementById("allowlist-table");
-  try {
-    const res = await fetch("/api/allowlist", { credentials: "same-origin", signal: ctrl.signal });
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) return;
-      renderTableError(tbody, 4, `Failed to load allowlist (HTTP ${res.status}).`, "allowlist");
-      return;
-    }
-    const entries = await res.json();
-    entries.forEach(e => {
-      const did = e.subject_did || e.allowed_did;
-      if (did && e.handle) {
-        didHandleCache.set(did, e.handle.replace(/^@/, ""));
-      }
-    });
-    const totalEl = document.getElementById("total-allowlisted");
-    if (totalEl) totalEl.innerText = entries.length;
-    const tabAllowEl = document.getElementById("tab-allowlist-count");
-    if (tabAllowEl) tabAllowEl.innerText = entries.length.toLocaleString();
-    if (!tbody) return;
+  if (!tbody) return;
 
-    if (entries.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="table-empty-cell">No accounts on your allowlist yet.</td></tr>';
-      return;
-    }
+  const query = (document.getElementById("allowlist-search-input")?.value || "").toLowerCase().trim();
+  const cleanQuery = query.replace(/^@/, "");
+  const filtered = query
+    ? allAllowlistEntries.filter(e => {
+        const did = e.subject_did || e.allowed_did || "";
+        const handle = e.handle || didHandleCache.get(did) || "";
+        const reason = e.reason || "";
+        return did.toLowerCase().includes(query) ||
+               handle.toLowerCase().includes(cleanQuery) ||
+               (`@${handle.toLowerCase()}`).includes(query) ||
+               reason.toLowerCase().includes(query);
+      })
+    : allAllowlistEntries;
 
-    tbody.innerHTML = entries.map(e => {
+  allowlistFilteredTotal = filtered.length;
+  if (allowlistOffset >= allowlistFilteredTotal && allowlistFilteredTotal > 0) {
+    allowlistOffset = Math.max(0, Math.floor((allowlistFilteredTotal - 1) / allowlistPageSize) * allowlistPageSize);
+  } else if (allowlistFilteredTotal === 0) {
+    allowlistOffset = 0;
+  }
+
+  const pageItems = filtered.slice(allowlistOffset, allowlistOffset + allowlistPageSize);
+  if (pageItems.length === 0) {
+    const emptyMsg = query
+      ? "No matching allowlisted accounts found."
+      : "No accounts on your allowlist yet.";
+    tbody.innerHTML = `<tr><td colspan="4" class="table-empty-cell">${emptyMsg}</td></tr>`;
+  } else {
+    tbody.innerHTML = pageItems.map(e => {
       const did = e.subject_did || e.allowed_did || "";
       const fullDate = formatFullDate(e.created_at);
       return `
@@ -1464,11 +1657,52 @@ async function loadAllowlist() {
         </tr>
       `;
     }).join("");
-
     enhanceUnresolvedAccountCells(tbody);
+  }
+
+  updatePaginationBar({
+    barId: "allowlist-pagination",
+    infoId: "allowlist-page-info",
+    prevId: "allowlist-prev-btn",
+    nextId: "allowlist-next-btn",
+    pagesId: "allowlist-pages",
+    sizeId: "allowlist-page-size",
+    total: allowlistFilteredTotal,
+    count: pageItems.length,
+    offset: allowlistOffset,
+    pageSize: allowlistPageSize,
+    minShowSize: DEFAULT_PAGE_SIZE
+  });
+}
+
+async function loadAllowlist() {
+  const ctrl = startLoaderRequest("allowlist");
+  const tbody = document.getElementById("allowlist-table");
+  try {
+    const res = await fetch("/api/allowlist", { credentials: "same-origin", signal: ctrl.signal });
+    if (!res.ok) {
+      setHidden(document.getElementById("allowlist-pagination"), true);
+      if (res.status === 401 || res.status === 403) return;
+      renderTableError(tbody, 4, `Failed to load allowlist (HTTP ${res.status}).`, "allowlist");
+      return;
+    }
+    const entries = await res.json();
+    allAllowlistEntries = Array.isArray(entries) ? entries : [];
+    allAllowlistEntries.forEach(e => {
+      const did = e.subject_did || e.allowed_did;
+      if (did && e.handle) {
+        didHandleCache.set(did, e.handle.replace(/^@/, ""));
+      }
+    });
+    const totalEl = document.getElementById("total-allowlisted");
+    if (totalEl) totalEl.innerText = allAllowlistEntries.length.toLocaleString();
+    const tabAllowEl = document.getElementById("tab-allowlist-count");
+    if (tabAllowEl) tabAllowEl.innerText = allAllowlistEntries.length.toLocaleString();
+    renderAllowlistPage();
   } catch (e) {
     if (e && e.name === "AbortError") return;
     console.error("Allowlist fetch failed", e);
+    setHidden(document.getElementById("allowlist-pagination"), true);
     renderTableError(tbody, 4, "Network error loading allowlist.", "allowlist");
   }
 }
@@ -2288,7 +2522,10 @@ function renderUnauthenticated() {
   setHidden(document.getElementById("bounces-admin-scope-container"), true);
   setHidden(document.getElementById("bounces-target-header"), true);
   setHidden(document.getElementById("bounces-pagination"), true);
+  setHidden(document.getElementById("allowlist-pagination"), true);
   setHidden(document.getElementById("evals-pagination"), true);
+  setHidden(document.getElementById("tenants-pagination"), true);
+  setHidden(document.getElementById("storms-pagination"), true);
   renderRulesUnauthenticated();
 }
 
@@ -2303,11 +2540,21 @@ async function signOut() {
   allBounces = [];
   bouncesOffset = 0;
   bouncesTotal = 0;
+  allAllowlistEntries = [];
+  allowlistOffset = 0;
+  allowlistFilteredTotal = 0;
   evalsOffset = 0;
   evalsTotal = 0;
+  allAdminTenants = [];
+  tenantsOffset = 0;
   allStorms = [];
+  stormsOffset = 0;
   stormModeActiveState = false;
   currentBannerStorm = null;
+  const bouncesSearch = document.getElementById("bounces-search-input");
+  if (bouncesSearch) bouncesSearch.value = "";
+  const allowlistSearch = document.getElementById("allowlist-search-input");
+  if (allowlistSearch) allowlistSearch.value = "";
   const stormsList = document.getElementById("storms-list");
   if (stormsList) stormsList.innerHTML = "";
   const tabBouncesEl = document.getElementById("tab-bounces-count");
@@ -2351,60 +2598,22 @@ async function toggleCurrentTenantDefense() {
   }
 }
 
-async function loadAdminTenants() {
-  const ctrl = startLoaderRequest("tenants");
+function renderAdminTenantsPage() {
   const tbody = document.getElementById("admin-tenants-table");
-  try {
-    const res = await fetch("/api/admin/tenants", { credentials: "same-origin", signal: ctrl.signal });
-    if (!res.ok) {
-      if (res.status === 403 || res.status === 401) {
-        setHidden(document.getElementById("admin-fleet-card"), true);
-        return;
-      }
-      renderTableError(tbody, 6, `Failed to load tenant fleet (HTTP ${res.status}).`, "tenants");
-      return;
-    }
-    const data = await res.json();
-    if (data.tenants) {
-      data.tenants.forEach(t => {
-        if (t.did && t.handle) {
-          didHandleCache.set(t.did, t.handle.replace(/^@/, ""));
-        }
-      });
+  if (!tbody) return;
 
-      const scopeSelect = document.getElementById("bounces-scope-select");
-      if (scopeSelect) {
-        const currentVal = scopeSelect.value;
-        let opts = '<option value="mine">My Bounces Only</option><option value="all">Fleet-Wide (All Tenants)</option>';
-        data.tenants.forEach(t => {
-          const label = t.handle ? `@${t.handle.replace(/^@/, "")}` : (t.did.substring(0, 16) + "...");
-          opts += `<option value="${escapeHtml(t.did)}">Tenant: ${escapeHtml(label)}</option>`;
-        });
-        scopeSelect.innerHTML = opts;
-        if (Array.from(scopeSelect.options).some(o => o.value === currentVal)) {
-          scopeSelect.value = currentVal;
-        }
-      }
-    }
-    const totalEl = document.getElementById("admin-total-tenants");
-    if (totalEl) totalEl.innerText = data.total;
-    const activeEl = document.getElementById("admin-active-tenants");
-    if (activeEl) activeEl.innerText = data.active_count;
-    const pausedEl = document.getElementById("admin-paused-tenants");
-    if (pausedEl) pausedEl.innerText = data.paused_count;
-    const kpiMonVal = document.getElementById("kpi-monitored-val");
-    if (kpiMonVal && data.monitored_count !== undefined) {
-      kpiMonVal.innerText = data.monitored_count.toLocaleString();
-    }
+  const total = allAdminTenants.length;
+  if (tenantsOffset >= total && total > 0) {
+    tenantsOffset = Math.max(0, Math.floor((total - 1) / tenantsPageSize) * tenantsPageSize);
+  } else if (total === 0) {
+    tenantsOffset = 0;
+  }
 
-    if (!tbody) return;
-
-    if (data.tenants.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" class="table-empty-cell">No tenants enrolled in fleet yet.</td></tr>';
-      return;
-    }
-
-    tbody.innerHTML = data.tenants.map(t => {
+  const pageItems = allAdminTenants.slice(tenantsOffset, tenantsOffset + tenantsPageSize);
+  if (pageItems.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="table-empty-cell">No tenants enrolled in fleet yet.</td></tr>';
+  } else {
+    tbody.innerHTML = pageItems.map(t => {
       const statusBadge = t.is_active
         ? '<span class="status-badge badge-success badge-sm-text">Active</span>'
         : '<span class="status-badge badge-warning badge-sm-text">Paused</span>';
@@ -2433,11 +2642,75 @@ async function loadAdminTenants() {
         </tr>
       `;
     }).join("");
-
     enhanceUnresolvedAccountCells(tbody);
+  }
+
+  updatePaginationBar({
+    barId: "tenants-pagination",
+    infoId: "tenants-page-info",
+    prevId: "tenants-prev-btn",
+    nextId: "tenants-next-btn",
+    pagesId: "tenants-pages",
+    sizeId: "tenants-page-size",
+    total,
+    count: pageItems.length,
+    offset: tenantsOffset,
+    pageSize: tenantsPageSize,
+    minShowSize: DEFAULT_PAGE_SIZE
+  });
+}
+
+async function loadAdminTenants() {
+  const ctrl = startLoaderRequest("tenants");
+  const tbody = document.getElementById("admin-tenants-table");
+  try {
+    const res = await fetch("/api/admin/tenants", { credentials: "same-origin", signal: ctrl.signal });
+    if (!res.ok) {
+      setHidden(document.getElementById("tenants-pagination"), true);
+      if (res.status === 403 || res.status === 401) {
+        setHidden(document.getElementById("admin-fleet-card"), true);
+        return;
+      }
+      renderTableError(tbody, 6, `Failed to load tenant fleet (HTTP ${res.status}).`, "tenants");
+      return;
+    }
+    const data = await res.json();
+    allAdminTenants = Array.isArray(data.tenants) ? data.tenants : [];
+    allAdminTenants.forEach(t => {
+      if (t.did && t.handle) {
+        didHandleCache.set(t.did, t.handle.replace(/^@/, ""));
+      }
+    });
+
+    const scopeSelect = document.getElementById("bounces-scope-select");
+    if (scopeSelect) {
+      const currentVal = scopeSelect.value;
+      let opts = '<option value="mine">My Bounces Only</option><option value="all">Fleet-Wide (All Tenants)</option>';
+      allAdminTenants.forEach(t => {
+        const label = t.handle ? `@${t.handle.replace(/^@/, "")}` : (t.did.substring(0, 16) + "...");
+        opts += `<option value="${escapeHtml(t.did)}">Tenant: ${escapeHtml(label)}</option>`;
+      });
+      scopeSelect.innerHTML = opts;
+      if (Array.from(scopeSelect.options).some(o => o.value === currentVal)) {
+        scopeSelect.value = currentVal;
+      }
+    }
+    const totalEl = document.getElementById("admin-total-tenants");
+    if (totalEl) totalEl.innerText = data.total;
+    const activeEl = document.getElementById("admin-active-tenants");
+    if (activeEl) activeEl.innerText = data.active_count;
+    const pausedEl = document.getElementById("admin-paused-tenants");
+    if (pausedEl) pausedEl.innerText = data.paused_count;
+    const kpiMonVal = document.getElementById("kpi-monitored-val");
+    if (kpiMonVal && data.monitored_count !== undefined) {
+      kpiMonVal.innerText = data.monitored_count.toLocaleString();
+    }
+
+    renderAdminTenantsPage();
   } catch (e) {
     if (e && e.name === "AbortError") return;
     console.error("Admin fleet load failed", e);
+    setHidden(document.getElementById("tenants-pagination"), true);
     renderTableError(tbody, 6, "Network error loading tenant fleet.", "tenants");
   }
 }
@@ -2479,12 +2752,13 @@ function formatModListUrl(uri) {
 async function loadAdminEvaluations() {
   const ctrl = startLoaderRequest("evals");
   const sourceFilter = document.getElementById("admin-eval-source-filter")?.value || "all";
-  const url = `/api/evaluations?limit=${PAGE_SIZE}&offset=${evalsOffset}&source=${encodeURIComponent(sourceFilter)}`;
+  const url = `/api/evaluations?limit=${evalsPageSize}&offset=${evalsOffset}&source=${encodeURIComponent(sourceFilter)}`;
   const tbody = document.getElementById("admin-evals-table");
 
   try {
     const res = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
     if (!res.ok) {
+      setHidden(document.getElementById("evals-pagination"), true);
       if (res.status === 403 || res.status === 401) {
         setHidden(document.getElementById("admin-eval-card"), true);
         return;
@@ -2498,11 +2772,28 @@ async function loadAdminEvaluations() {
     const totalEl = document.getElementById("admin-total-evals");
     if (totalEl) totalEl.innerText = evalsTotal.toLocaleString();
 
+    if (evalsOffset > 0 && evalList.length === 0 && evalsTotal > 0) {
+      evalsOffset = Math.max(0, Math.floor((evalsTotal - 1) / evalsPageSize) * evalsPageSize);
+      return loadAdminEvaluations();
+    }
+
     if (!tbody) return;
 
     if (evalList.length === 0) {
       tbody.innerHTML = '<tr><td colspan="8" class="table-empty-cell">No evaluation logs recorded yet. Incoming interactions from the Bluesky Jetstream firehose will appear here in real time.</td></tr>';
-      updatePaginationBar("evals-pagination", "evals-page-info", "evals-prev-btn", "evals-next-btn", evalsTotal, 0, evalsOffset);
+      updatePaginationBar({
+        barId: "evals-pagination",
+        infoId: "evals-page-info",
+        prevId: "evals-prev-btn",
+        nextId: "evals-next-btn",
+        pagesId: "evals-pages",
+        sizeId: "evals-page-size",
+        total: evalsTotal,
+        count: 0,
+        offset: evalsOffset,
+        pageSize: evalsPageSize,
+        minShowSize: DEFAULT_PAGE_SIZE
+      });
       return;
     }
 
@@ -2517,18 +2808,23 @@ async function loadAdminEvaluations() {
 
     tbody.innerHTML = evalList.map(renderEvaluationRow).join("");
     enhanceUnresolvedAccountCells(tbody);
-    updatePaginationBar(
-      "evals-pagination",
-      "evals-page-info",
-      "evals-prev-btn",
-      "evals-next-btn",
-      evalsTotal,
-      evalList.length,
-      evalsOffset
-    );
+    updatePaginationBar({
+      barId: "evals-pagination",
+      infoId: "evals-page-info",
+      prevId: "evals-prev-btn",
+      nextId: "evals-next-btn",
+      pagesId: "evals-pages",
+      sizeId: "evals-page-size",
+      total: evalsTotal,
+      count: evalList.length,
+      offset: evalsOffset,
+      pageSize: evalsPageSize,
+      minShowSize: DEFAULT_PAGE_SIZE
+    });
   } catch (e) {
     if (e && e.name === "AbortError") return;
     console.error("Evaluation log load failed", e);
+    setHidden(document.getElementById("evals-pagination"), true);
     renderTableError(tbody, 8, "Network error loading evaluation logs.", "evals");
   }
 }
@@ -2691,13 +2987,14 @@ async function loadStorms() {
   const ctrl = startLoaderRequest("storms");
   const listEl = document.getElementById("storms-list");
   try {
-    let url = "/api/storms?limit=20";
+    let url = "/api/storms?limit=50";
     const scopedDid = getSelectedStormScopeDid();
     if (scopedDid) {
       url += `&user_did=${encodeURIComponent(scopedDid)}`;
     }
     const res = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
     if (!res.ok) {
+      setHidden(document.getElementById("storms-pagination"), true);
       if (res.status === 401 || res.status === 403) return;
       if (listEl) {
         listEl.innerHTML = `
@@ -2716,6 +3013,7 @@ async function loadStorms() {
   } catch (e) {
     if (e && e.name === "AbortError") return;
     console.error("Storms fetch failed", e);
+    setHidden(document.getElementById("storms-pagination"), true);
     if (listEl) {
       listEl.innerHTML = `
         <div class="storms-empty table-error-box">
@@ -2819,11 +3117,30 @@ function renderStorms() {
   if (!listEl) return;
 
   if (allStorms.length === 0) {
+    stormsOffset = 0;
     listEl.innerHTML = '<div class="storms-empty">No dogpile surges detected yet. Out-of-network reply/quote spikes will appear here automatically.</div>';
+    updatePaginationBar({
+      barId: "storms-pagination",
+      infoId: "storms-page-info",
+      prevId: "storms-prev-btn",
+      nextId: "storms-next-btn",
+      pagesId: "storms-pages",
+      sizeId: "storms-page-size",
+      total: 0,
+      count: 0,
+      offset: 0,
+      pageSize: stormsPageSize,
+      minShowSize: DEFAULT_STORMS_PAGE_SIZE
+    });
     return;
   }
 
-  listEl.innerHTML = allStorms.map((s) => {
+  if (stormsOffset >= allStorms.length) {
+    stormsOffset = Math.max(0, Math.floor((allStorms.length - 1) / stormsPageSize) * stormsPageSize);
+  }
+  const pageStorms = allStorms.slice(stormsOffset, stormsOffset + stormsPageSize);
+
+  listEl.innerHTML = pageStorms.map((s) => {
     const m = s.metrics || {};
     const oon = m.unique_oon_authors_short || 0;
     const total = m.unique_authors_short || 0;
@@ -2906,6 +3223,20 @@ function renderStorms() {
       </div>
     `;
   }).join("");
+
+  updatePaginationBar({
+    barId: "storms-pagination",
+    infoId: "storms-page-info",
+    prevId: "storms-prev-btn",
+    nextId: "storms-next-btn",
+    pagesId: "storms-pages",
+    sizeId: "storms-page-size",
+    total: allStorms.length,
+    count: pageStorms.length,
+    offset: stormsOffset,
+    pageSize: stormsPageSize,
+    minShowSize: DEFAULT_STORMS_PAGE_SIZE
+  });
 }
 
 async function toggleStormMode(enabled, targetDidOverride = null) {
@@ -3152,6 +3483,22 @@ function initEventBindings() {
     });
   }
 
+  wirePaginationControls({
+    key: "storms",
+    barId: "storms-pagination",
+    prevId: "storms-prev-btn",
+    nextId: "storms-next-btn",
+    pagesId: "storms-pages",
+    sizeId: "storms-page-size",
+    allowedSizes: STORMS_PAGE_SIZE_OPTIONS,
+    getState: () => ({ offset: stormsOffset, pageSize: stormsPageSize, total: allStorms.length }),
+    setState: (s) => {
+      if (typeof s.offset === "number") stormsOffset = s.offset;
+      if (typeof s.pageSize === "number") stormsPageSize = s.pageSize;
+    },
+    onChange: renderStorms
+  });
+
   const bouncesScopeSelect = document.getElementById("bounces-scope-select");
   if (bouncesScopeSelect) bouncesScopeSelect.addEventListener("change", onBouncesScopeChange);
   const bouncesRefreshBtn = document.getElementById("bounces-refresh-btn");
@@ -3159,22 +3506,21 @@ function initEventBindings() {
   const bouncesSearchInput = document.getElementById("bounces-search-input");
   if (bouncesSearchInput) bouncesSearchInput.addEventListener("input", scheduleFilterBounces);
 
-  const bouncesPrevBtn = document.getElementById("bounces-prev-btn");
-  if (bouncesPrevBtn) {
-    bouncesPrevBtn.addEventListener("click", () => {
-      bouncesOffset = Math.max(0, bouncesOffset - PAGE_SIZE);
-      loadBounces();
-    });
-  }
-  const bouncesNextBtn = document.getElementById("bounces-next-btn");
-  if (bouncesNextBtn) {
-    bouncesNextBtn.addEventListener("click", () => {
-      if (bouncesOffset + PAGE_SIZE < bouncesTotal) {
-        bouncesOffset += PAGE_SIZE;
-        loadBounces();
-      }
-    });
-  }
+  wirePaginationControls({
+    key: "bounces",
+    barId: "bounces-pagination",
+    prevId: "bounces-prev-btn",
+    nextId: "bounces-next-btn",
+    pagesId: "bounces-pages",
+    sizeId: "bounces-page-size",
+    allowedSizes: TABLE_PAGE_SIZE_OPTIONS,
+    getState: () => ({ offset: bouncesOffset, pageSize: bouncesPageSize, total: bouncesTotal }),
+    setState: (s) => {
+      if (typeof s.offset === "number") bouncesOffset = s.offset;
+      if (typeof s.pageSize === "number") bouncesPageSize = s.pageSize;
+    },
+    onChange: loadBounces
+  });
 
   const bouncesTable = document.getElementById("bounces-table");
   if (bouncesTable) {
@@ -3232,6 +3578,23 @@ function initEventBindings() {
   if (allowlistRefreshBtn) allowlistRefreshBtn.addEventListener("click", loadAllowlist);
   const allowlistAddBtn = document.getElementById("allowlist-add-btn");
   if (allowlistAddBtn) allowlistAddBtn.addEventListener("click", addAllowlistEntry);
+  const allowlistSearchInput = document.getElementById("allowlist-search-input");
+  if (allowlistSearchInput) allowlistSearchInput.addEventListener("input", scheduleFilterAllowlist);
+  wirePaginationControls({
+    key: "allowlist",
+    barId: "allowlist-pagination",
+    prevId: "allowlist-prev-btn",
+    nextId: "allowlist-next-btn",
+    pagesId: "allowlist-pages",
+    sizeId: "allowlist-page-size",
+    allowedSizes: TABLE_PAGE_SIZE_OPTIONS,
+    getState: () => ({ offset: allowlistOffset, pageSize: allowlistPageSize, total: allowlistFilteredTotal }),
+    setState: (s) => {
+      if (typeof s.offset === "number") allowlistOffset = s.offset;
+      if (typeof s.pageSize === "number") allowlistPageSize = s.pageSize;
+    },
+    onChange: renderAllowlistPage
+  });
   const allowlistTable = document.getElementById("allowlist-table");
   if (allowlistTable) {
     allowlistTable.addEventListener("click", (evt) => {
@@ -3251,25 +3614,39 @@ function initEventBindings() {
   }
   const evalsRefreshBtn = document.getElementById("admin-evals-refresh-btn");
   if (evalsRefreshBtn) evalsRefreshBtn.addEventListener("click", loadAdminEvaluations);
-  const evalsPrevBtn = document.getElementById("evals-prev-btn");
-  if (evalsPrevBtn) {
-    evalsPrevBtn.addEventListener("click", () => {
-      evalsOffset = Math.max(0, evalsOffset - PAGE_SIZE);
-      loadAdminEvaluations();
-    });
-  }
-  const evalsNextBtn = document.getElementById("evals-next-btn");
-  if (evalsNextBtn) {
-    evalsNextBtn.addEventListener("click", () => {
-      if (evalsOffset + PAGE_SIZE < evalsTotal) {
-        evalsOffset += PAGE_SIZE;
-        loadAdminEvaluations();
-      }
-    });
-  }
+  wirePaginationControls({
+    key: "evals",
+    barId: "evals-pagination",
+    prevId: "evals-prev-btn",
+    nextId: "evals-next-btn",
+    pagesId: "evals-pages",
+    sizeId: "evals-page-size",
+    allowedSizes: TABLE_PAGE_SIZE_OPTIONS,
+    getState: () => ({ offset: evalsOffset, pageSize: evalsPageSize, total: evalsTotal }),
+    setState: (s) => {
+      if (typeof s.offset === "number") evalsOffset = s.offset;
+      if (typeof s.pageSize === "number") evalsPageSize = s.pageSize;
+    },
+    onChange: loadAdminEvaluations
+  });
 
   const tenantsRefreshBtn = document.getElementById("admin-tenants-refresh-btn");
   if (tenantsRefreshBtn) tenantsRefreshBtn.addEventListener("click", loadAdminTenants);
+  wirePaginationControls({
+    key: "tenants",
+    barId: "tenants-pagination",
+    prevId: "tenants-prev-btn",
+    nextId: "tenants-next-btn",
+    pagesId: "tenants-pages",
+    sizeId: "tenants-page-size",
+    allowedSizes: TENANTS_PAGE_SIZE_OPTIONS,
+    getState: () => ({ offset: tenantsOffset, pageSize: tenantsPageSize, total: allAdminTenants.length }),
+    setState: (s) => {
+      if (typeof s.offset === "number") tenantsOffset = s.offset;
+      if (typeof s.pageSize === "number") tenantsPageSize = s.pageSize;
+    },
+    onChange: renderAdminTenantsPage
+  });
   const tenantsTable = document.getElementById("admin-tenants-table");
   if (tenantsTable) {
     tenantsTable.addEventListener("click", (e) => {

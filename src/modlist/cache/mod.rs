@@ -1658,4 +1658,104 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn test_list_and_count_bounces_filtered_across_fields_handles_and_like_escapes() {
+        let cache = test_cache();
+
+        cache
+            .set_handle_for_did("did:plc:spammer1", "crypto.bot.test")
+            .unwrap();
+        cache
+            .set_handle_for_did("did:plc:troll2", "meanie.example")
+            .unwrap();
+        cache
+            .set_handle_for_did("did:plc:bob", "bob.example")
+            .unwrap();
+
+        let mut b1 = bounce_fixture("did:plc:alice", "did:plc:spammer1");
+        b1.category = "crypto_spam".to_string();
+        b1.reason = "Guaranteed 100% return airdrop".to_string();
+        b1.post_text = "Claim your 100% bonus now".to_string();
+        b1.bounced_at = 1_000;
+        cache.record_bounce(&b1).unwrap();
+
+        let mut b2 = bounce_fixture("did:plc:alice", "did:plc:troll2");
+        b2.category = "harassment".to_string();
+        b2.reason = "Direct personal insult".to_string();
+        b2.post_text = "You are terrible".to_string();
+        b2.bounced_at = 2_000;
+        cache.record_bounce(&b2).unwrap();
+
+        let mut b3 = bounce_fixture("did:plc:bob", "did:plc:spammer1");
+        b3.category = "crypto_spam".to_string();
+        b3.reason = "Another crypto_spam pitch".to_string();
+        b3.post_text = "Free tokens".to_string();
+        b3.bounced_at = 3_000;
+        cache.record_bounce(&b3).unwrap();
+
+        // Blank query falls back cleanly to unfiltered pagination/count.
+        assert_eq!(cache.count_bounced_filtered(None, "   ").unwrap(), 3);
+        assert_eq!(
+            cache
+                .count_bounced_filtered(Some("did:plc:alice"), "")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            cache
+                .list_recent_bounces_filtered(None, " ", 2, 0)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Handle search works both with and without leading '@', case-insensitively.
+        assert_eq!(
+            cache
+                .count_bounced_filtered(Some("did:plc:alice"), "@CRYPTO.BOT")
+                .unwrap(),
+            1
+        );
+        let by_handle = cache
+            .list_recent_bounces_filtered(None, "crypto.bot", 10, 0)
+            .unwrap();
+        assert_eq!(by_handle.len(), 2);
+        assert_eq!(by_handle[0].protected_did, "did:plc:bob");
+        assert_eq!(by_handle[1].protected_did, "did:plc:alice");
+
+        // Pagination over filtered fleet-wide results.
+        let page2 = cache
+            .list_recent_bounces_filtered(None, "crypto_spam", 1, 1)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].protected_did, "did:plc:alice");
+
+        // Literal '%' and '_' in query must be escaped and not act as SQL wildcards.
+        assert_eq!(cache.count_bounced_filtered(None, "100%").unwrap(), 1);
+        assert_eq!(
+            cache.count_bounced_filtered(None, "crypto_spam").unwrap(),
+            2
+        );
+        assert_eq!(
+            cache.count_bounced_filtered(None, "cryptoXspam").unwrap(),
+            0
+        );
+
+        // Target handle match (fleet-wide).
+        assert_eq!(
+            cache.count_bounced_filtered(None, "@bob.example").unwrap(),
+            1
+        );
+
+        // Empty/whitespace protected_did rejected.
+        assert!(matches!(
+            cache.count_bounced_filtered(Some("  "), "spam"),
+            Err(SkybouncerError::Config(_))
+        ));
+        assert!(matches!(
+            cache.list_recent_bounces_filtered(Some(""), "spam", 10, 0),
+            Err(SkybouncerError::Config(_))
+        ));
+    }
 }
