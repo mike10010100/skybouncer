@@ -960,6 +960,7 @@ mod tests {
 
     #[test]
     fn test_load_or_create_oauth_client_key_persists_and_reloads() {
+        let _env_guard = crate::crypto::test_env_lock().lock().unwrap();
         let registry = test_registry();
         let k1 = registry.load_or_create_oauth_client_key().unwrap();
         let k2 = registry.load_or_create_oauth_client_key().unwrap();
