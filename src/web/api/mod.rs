@@ -205,6 +205,8 @@ pub struct BouncesQuery {
     pub offset: Option<usize>,
     /// Optional protected DID to filter bounces for a specific user.
     pub user_did: Option<String>,
+    /// Optional case-insensitive search substring matching handle, DID, category, reason, or post text.
+    pub q: Option<String>,
 }
 
 /// Paginated response payload for `GET /api/bounces`.

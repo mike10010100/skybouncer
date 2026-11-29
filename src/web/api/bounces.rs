@@ -56,28 +56,59 @@ pub async fn get_bounces(
         Some(caller_did.as_str())
     };
 
-    let total = match filter_did {
-        Some(did) => state.engine.count_bounced_for(did),
-        None => state.engine.count_bounced(),
-    }
-    .map_err(|e| {
-        tracing::error!(error = %e, "Failed to count recent bounces");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to load recent bounces".to_string(),
-        )
-    })?;
+    let search_query: Option<String> = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect());
 
-    let bounces = state
-        .engine
-        .list_recent_bounces_paginated(filter_did, limit, offset)
+    let (total, bounces) = if let Some(ref q) = search_query {
+        let total = state
+            .engine
+            .count_bounced_filtered(filter_did, q)
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to count filtered bounces");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to load recent bounces".to_string(),
+                )
+            })?;
+        let bounces = state
+            .engine
+            .list_recent_bounces_filtered(filter_did, q, limit, offset)
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to list filtered bounces");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to load recent bounces".to_string(),
+                )
+            })?;
+        (total, bounces)
+    } else {
+        let total = match filter_did {
+            Some(did) => state.engine.count_bounced_for(did),
+            None => state.engine.count_bounced(),
+        }
         .map_err(|e| {
-            tracing::error!(error = %e, "Failed to list recent bounces");
+            tracing::error!(error = %e, "Failed to count recent bounces");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to load recent bounces".to_string(),
             )
         })?;
+        let bounces = state
+            .engine
+            .list_recent_bounces_paginated(filter_did, limit, offset)
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to list recent bounces");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to load recent bounces".to_string(),
+                )
+            })?;
+        (total, bounces)
+    };
 
     let enriched = bounces
         .into_iter()

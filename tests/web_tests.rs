@@ -6585,3 +6585,131 @@ async fn test_pr5_api_bounces_pagination_and_tenant_scoping() {
     assert_eq!(bob_res.bounces[0].user.protected_did, "did:plc:bob");
     assert_eq!(bob_res.bounces[0].user.subject_did, "did:plc:violator3");
 }
+
+#[tokio::test]
+async fn test_api_bounces_server_side_search_and_pagination_ui_contract() {
+    let (engine, cache, _pds, app) = setup_test_web_environment("did:plc:alice").await;
+    let admin_tok = create_test_session(&engine, "did:plc:alice");
+
+    cache
+        .set_handle_for_did("did:plc:spammer_a", "airdrop.bot.test")
+        .unwrap();
+    cache
+        .set_handle_for_did("did:plc:spammer_b", "harasser.test")
+        .unwrap();
+
+    for (idx, (did, cat, reason, text)) in [
+        (
+            "did:plc:spammer_a",
+            "crypto_spam",
+            "Free 100% airdrop lure",
+            "Claim free coins now",
+        ),
+        (
+            "did:plc:spammer_b",
+            "harassment",
+            "Personal attack",
+            "Rude insult",
+        ),
+        (
+            "did:plc:spammer_c",
+            "crypto_spam",
+            "Token presale spam",
+            "Buy presale tokens",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cache
+            .record_bounce(&skybouncer::modlist::BouncedUser {
+                subject_did: did.to_string(),
+                listitem_uri: format!("at://did:plc:alice/app.bsky.graph.listitem/rk_q_{idx}"),
+                listitem_rkey: format!("rk_q_{idx}"),
+                listitem_cid: format!("cid_q_{idx}"),
+                category: cat.to_string(),
+                confidence: 0.95,
+                reason: reason.to_string(),
+                post_uri: format!("at://{did}/app.bsky.feed.post/p{idx}"),
+                bounced_at: 1_750_000_000_000_000 + (idx as u64) * 1000,
+                protected_did: "did:plc:alice".to_string(),
+                post_text: text.to_string(),
+                expires_at: None,
+                reply_to_uri: None,
+            })
+            .unwrap();
+    }
+
+    // 1. Server-side search across pages by category with limit=1, offset=1.
+    let resp_cat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/bounces?user_did=did:plc:alice&q=crypto_spam&limit=1&offset=1")
+                .header("cookie", format!("skybouncer_session={admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cat.status(), StatusCode::OK);
+    let body_cat: BouncesResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp_cat.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_cat.total, 2);
+    assert_eq!(body_cat.bounces.len(), 1);
+    assert_eq!(body_cat.bounces[0].user.subject_did, "did:plc:spammer_a");
+
+    // 2. Server-side search by '@handle' and literal '%' substring.
+    let resp_handle = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/bounces?user_did=did:plc:alice&q=%40airdrop.bot&limit=10&offset=0")
+                .header("cookie", format!("skybouncer_session={admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_handle.status(), StatusCode::OK);
+    let body_handle: BouncesResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp_handle.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_handle.total, 1);
+    assert_eq!(body_handle.bounces[0].user.subject_did, "did:plc:spammer_a");
+
+    // 3. Verify all 5 dashboard list pagination landmarks and controls are wired in HTML & JS.
+    for id in [
+        "bounces-pagination",
+        "bounces-page-size",
+        "bounces-pages",
+        "allowlist-search-input",
+        "allowlist-pagination",
+        "allowlist-page-size",
+        "allowlist-pages",
+        "evals-pagination",
+        "evals-page-size",
+        "evals-pages",
+        "tenants-pagination",
+        "tenants-page-size",
+        "tenants-pages",
+        "storms-pagination",
+        "storms-page-size",
+        "storms-pages",
+    ] {
+        assert!(
+            skybouncer::web::DASHBOARD_HTML.contains(id),
+            "DASHBOARD_HTML missing pagination element id={id}"
+        );
+        assert!(
+            skybouncer::web::DASHBOARD_JS.contains(id),
+            "DASHBOARD_JS missing pagination wiring for id={id}"
+        );
+    }
+}

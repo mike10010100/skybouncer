@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.11] - 2026-11-29
+
+### Added
+
+- **Unified Dashboard Pagination & Server-Side Bounce Search (`assets/{dashboard.html,dashboard.css,dashboard.js}`, `src/modlist/cache/bounces.rs`, `src/engine/modlist_ops.rs`, `src/web/api/{mod,bounces}.rs`)**:
+  - Added accessible `<nav>` pagination bars with numbered page-window buttons (with ellipsis), Prev/Next controls, and `localStorage`-persisted per-page selectors across all 5 dashboard lists: Recently Bounced Violators (default `10`), Trusted Allowlist (default `10`), Tier 1 & Tier 2 Evaluation Log (default `10`), Multi-Tenant Fleet Administration (default `10`), and Dogpile & Storm Radar (default `5`).
+  - Added search/filter input (`#allowlist-search-input`) for the Trusted Allowlist table.
+  - Added optional `?q=` server-side case-insensitive search filtering to `GET /api/bounces` (`list_recent_bounces_filtered` + `count_bounced_filtered` with `LIKE ... ESCAPE '\'` literal escaping across violator/target DIDs, handles, categories, reasons, and post text) so searching Bounces spans all pages rather than only the current slice.
+
 ## [0.3.10] - 2026-11-29
 
 ### Fixed

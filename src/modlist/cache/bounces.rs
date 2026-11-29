@@ -1,5 +1,38 @@
 use super::*;
 
+const BOUNCED_USER_COLUMNS_ALIASED: &str = "b.subject_did, b.listitem_uri, b.listitem_rkey, \
+     b.listitem_cid, b.category, b.confidence, b.reason, b.post_uri, b.bounced_at, b.protected_did, \
+     b.post_text, b.expires_at, b.reply_to_uri";
+
+const BOUNCE_SEARCH_WHERE: &str = "(
+    LOWER(b.subject_did) LIKE ?1 ESCAPE '\\'
+    OR LOWER('@' || COALESCE(sh.handle, '')) LIKE ?1 ESCAPE '\\'
+    OR LOWER(b.protected_did) LIKE ?1 ESCAPE '\\'
+    OR LOWER('@' || COALESCE(ph.handle, '')) LIKE ?1 ESCAPE '\\'
+    OR LOWER(b.category) LIKE ?1 ESCAPE '\\'
+    OR LOWER(b.reason) LIKE ?1 ESCAPE '\\'
+    OR LOWER(COALESCE(b.post_text, '')) LIKE ?1 ESCAPE '\\'
+)";
+
+/// Builds a case-insensitive SQLite `LIKE ... ESCAPE '\'` substring pattern.
+fn escape_sql_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('%');
+    for ch in raw.chars() {
+        for lower in ch.to_lowercase() {
+            match lower {
+                '\\' | '%' | '_' => {
+                    out.push('\\');
+                    out.push(lower);
+                }
+                _ => out.push(lower),
+            }
+        }
+    }
+    out.push('%');
+    out
+}
+
 impl DeduplicationCache {
     /// Checks whether the subject DID is already recorded as bounced.
     ///
@@ -376,6 +409,71 @@ impl DeduplicationCache {
         Ok(list)
     }
 
+    /// Lists recently bounced users filtered by an optional protected user DID and a
+    /// case-insensitive search substring (`query`) with pagination (`limit`, `offset`).
+    ///
+    /// Matches against violator DID/handle, target DID/handle, category, reason, and post text.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Config`] if `protected_did` is `Some` and empty/whitespace,
+    /// or [`SkybouncerError::Database`] if the SQLite query fails.
+    pub fn list_recent_bounces_filtered(
+        &self,
+        protected_did: Option<&str>,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<BouncedUser>, SkybouncerError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.list_recent_bounces_paginated(protected_did, limit, offset);
+        }
+        let scoped_target = match protected_did {
+            Some(raw) => Some(crate::util::require_non_empty_did(raw, "protected_did")?),
+            None => None,
+        };
+        let pattern = escape_sql_like_pattern(trimmed);
+        let limit_i64 = i64::try_from(limit).unwrap_or(50);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        let mut list = Vec::new();
+
+        if let Some(target) = scoped_target {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {BOUNCED_USER_COLUMNS_ALIASED}
+                 FROM bounced_users b
+                 LEFT JOIN did_handles sh ON b.subject_did = sh.did
+                 LEFT JOIN did_handles ph ON b.protected_did = ph.did
+                 WHERE b.protected_did = ?2 AND {BOUNCE_SEARCH_WHERE}
+                 ORDER BY b.bounced_at DESC
+                 LIMIT ?3 OFFSET ?4;"
+            ))?;
+            let rows = stmt.query_map(
+                params![pattern, target, limit_i64, offset_i64],
+                map_bounced_user,
+            )?;
+            for r in rows {
+                list.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {BOUNCED_USER_COLUMNS_ALIASED}
+                 FROM bounced_users b
+                 LEFT JOIN did_handles sh ON b.subject_did = sh.did
+                 LEFT JOIN did_handles ph ON b.protected_did = ph.did
+                 WHERE {BOUNCE_SEARCH_WHERE}
+                 ORDER BY b.bounced_at DESC
+                 LIMIT ?2 OFFSET ?3;"
+            ))?;
+            let rows = stmt.query_map(params![pattern, limit_i64, offset_i64], map_bounced_user)?;
+            for r in rows {
+                list.push(r?);
+            }
+        }
+
+        Ok(list)
+    }
+
     /// Lists all temporary bounces that have expired relative to `now_us`.
     ///
     /// # Errors
@@ -698,6 +796,53 @@ impl DeduplicationCache {
         let mut stmt =
             conn.prepare_cached("SELECT COUNT(*) FROM bounced_users WHERE protected_did = ?1;")?;
         let count: i64 = stmt.query_row(params![protected_did], |row| row.get(0))?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    /// Counts bounced users matching an optional `protected_did` and case-insensitive `query`.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Config`] if `protected_did` is `Some` and empty/whitespace,
+    /// or [`SkybouncerError::Database`] if the SQLite query fails.
+    pub fn count_bounced_filtered(
+        &self,
+        protected_did: Option<&str>,
+        query: &str,
+    ) -> Result<usize, SkybouncerError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return match protected_did {
+                Some(did) => self.count_bounced_for(did),
+                None => self.count_bounced(),
+            };
+        }
+        let scoped_target = match protected_did {
+            Some(raw) => Some(crate::util::require_non_empty_did(raw, "protected_did")?),
+            None => None,
+        };
+        let pattern = escape_sql_like_pattern(trimmed);
+        let conn = self.conn.lock();
+
+        let count: i64 = if let Some(target) = scoped_target {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT COUNT(*)
+                 FROM bounced_users b
+                 LEFT JOIN did_handles sh ON b.subject_did = sh.did
+                 LEFT JOIN did_handles ph ON b.protected_did = ph.did
+                 WHERE b.protected_did = ?2 AND {BOUNCE_SEARCH_WHERE};"
+            ))?;
+            stmt.query_row(params![pattern, target], |row| row.get(0))?
+        } else {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT COUNT(*)
+                 FROM bounced_users b
+                 LEFT JOIN did_handles sh ON b.subject_did = sh.did
+                 LEFT JOIN did_handles ph ON b.protected_did = ph.did
+                 WHERE {BOUNCE_SEARCH_WHERE};"
+            ))?;
+            stmt.query_row(params![pattern], |row| row.get(0))?
+        };
+
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
