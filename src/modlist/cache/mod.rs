@@ -1568,6 +1568,8 @@ mod tests {
             stance: None,
             bounces_during_storm: 0,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         };
         let storm_id = cache.upsert_active_storm(&storm).unwrap();

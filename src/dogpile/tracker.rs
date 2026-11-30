@@ -89,6 +89,8 @@ struct FocalPostBucket {
     short_count: usize,
     short_author_counts: HashMap<String, usize>,
     short_oon_author_counts: HashMap<String, usize>,
+    medium_author_counts: HashMap<String, usize>,
+    medium_oon_author_counts: HashMap<String, usize>,
     reply_count_short: usize,
     quote_count_short: usize,
     mention_count_short: usize,
@@ -172,11 +174,44 @@ impl FocalPostBucket {
         }
     }
 
+    fn increment_medium_metrics(&mut self, ev: &TrackedEvent) {
+        *self
+            .medium_author_counts
+            .entry(ev.author_did.clone())
+            .or_insert(0) += 1;
+        if ev.is_oon {
+            *self
+                .medium_oon_author_counts
+                .entry(ev.author_did.clone())
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn decrement_medium_metrics(&mut self, ev: &TrackedEvent) {
+        if let Some(cnt) = self.medium_author_counts.get_mut(&ev.author_did) {
+            if *cnt <= 1 {
+                self.medium_author_counts.remove(&ev.author_did);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        if ev.is_oon {
+            if let Some(cnt) = self.medium_oon_author_counts.get_mut(&ev.author_did) {
+                if *cnt <= 1 {
+                    self.medium_oon_author_counts.remove(&ev.author_did);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+
     fn evict_front_event(&mut self) {
         let Some(ev) = self.events.pop_front() else {
             return;
         };
         self.seen_post_uris.remove(&ev.post_uri);
+        self.decrement_medium_metrics(&ev);
         if self.short_cursor > 0 {
             self.short_cursor -= 1;
         } else {
@@ -217,6 +252,7 @@ impl FocalPostBucket {
         while self.events.len() >= MAX_BUCKET_EVENTS {
             self.evict_front_event();
         }
+        self.increment_medium_metrics(&ev);
         let is_monotonic = self
             .events
             .back()
@@ -300,6 +336,8 @@ impl FocalPostBucket {
         self.short_count = 0;
         self.short_author_counts.clear();
         self.short_oon_author_counts.clear();
+        self.medium_author_counts.clear();
+        self.medium_oon_author_counts.clear();
         self.reply_count_short = 0;
         self.quote_count_short = 0;
         self.mention_count_short = 0;
@@ -586,6 +624,13 @@ impl DogpileTracker {
         } else {
             0.0
         };
+        let unique_authors_medium = bucket.medium_author_counts.len();
+        let unique_oon_authors_medium = bucket.medium_oon_author_counts.len();
+        let out_of_network_ratio_medium = if unique_authors_medium > 0 {
+            unique_oon_authors_medium as f64 / unique_authors_medium as f64
+        } else {
+            0.0
+        };
 
         let defensive_distress = defensive_blocks >= self.config.defensive_block_burst
             || defensive_detaches >= self.config.defensive_detach_burst;
@@ -593,9 +638,12 @@ impl DogpileTracker {
 
         let volume_triggered = unique_oon_authors_short >= self.config.min_unique_authors
             && out_of_network_ratio >= self.config.min_out_of_network_ratio;
+        let slow_burn_triggered = unique_oon_authors_medium
+            >= self.config.min_unique_authors_medium
+            && out_of_network_ratio_medium >= self.config.min_out_of_network_ratio;
         let distress_triggered = defensive_distress && unique_oon_authors_short >= reduced_min;
 
-        if !volume_triggered && !distress_triggered {
+        if !volume_triggered && !slow_burn_triggered && !distress_triggered {
             return None;
         }
 
@@ -623,10 +671,13 @@ impl DogpileTracker {
         let mut initial_metrics = StormMetrics {
             unique_authors_short,
             unique_oon_authors_short,
+            unique_authors_medium,
+            unique_oon_authors_medium,
             reply_count_short,
             quote_count_short,
             mention_count_short,
             out_of_network_ratio,
+            out_of_network_ratio_medium,
             direct_ratio: 0.0,
             dunk_ratio: 0.0,
             power_asymmetry: 1.0,
@@ -1785,5 +1836,68 @@ mod tests {
                 MAX_DEFENSIVE_EVENTS
             );
         }
+    }
+
+    #[test]
+    fn slow_burn_30m_window_triggers_stage2_and_prunes_medium_author_counts() {
+        let cfg = DogpileConfig::default()
+            .with_short_window(Duration::from_secs(300))
+            .with_medium_window(Duration::from_secs(1800))
+            .with_min_unique_authors(10)
+            .with_min_unique_authors_medium(15)
+            .with_min_out_of_network_ratio(0.70)
+            .with_eval_recheck_interval(Duration::from_secs(60));
+        let tracker = DogpileTracker::new(cfg);
+
+        // Feed 15 distinct OON authors spaced 100s apart across 25 minutes:
+        // Never more than 4 authors in any 5-minute short window (well below 10),
+        // yet reaches 15 distinct OON authors in the 30-minute medium window.
+        let base_us = 10_000 * 1_000_000_u64;
+        let mut fired = None;
+        for i in 0..15_u64 {
+            let ts = base_us + i * 100 * 1_000_000;
+            let inter = reply_from(
+                &format!("did:plc:slow_{i}"),
+                "did:plc:alice",
+                "slowpost",
+                &format!("r{i}"),
+                "steady trickle harassment",
+            );
+            let cand = tracker.record_interaction(&inter, true, ts);
+            if i < 14 {
+                assert!(
+                    cand.is_none(),
+                    "must not trigger before 15th author (i={i})"
+                );
+            } else {
+                fired = cand;
+            }
+        }
+        let cand = fired.expect("15th distinct OON author across 25m must trigger slow-burn");
+        assert!(cand.initial_metrics.unique_oon_authors_short <= 4);
+        assert_eq!(cand.initial_metrics.unique_authors_medium, 15);
+        assert_eq!(cand.initial_metrics.unique_oon_authors_medium, 15);
+        assert!((cand.initial_metrics.out_of_network_ratio_medium - 1.0).abs() < 1e-9);
+
+        // Advance past medium_window so older events evict and medium_author_counts shrink cleanly.
+        let after_medium = base_us + 4_000 * 1_000_000;
+        let fresh = reply_from(
+            "did:plc:fresh_after",
+            "did:plc:alice",
+            "slowpost",
+            "rfresh",
+            "single reply",
+        );
+        assert!(tracker
+            .record_interaction(&fresh, false, after_medium)
+            .is_none());
+        let shard = tracker.get_target_shard("did:plc:alice").unwrap();
+        let guard = shard.lock();
+        let bucket = guard
+            .buckets
+            .get("at://did:plc:alice/app.bsky.feed.post/slowpost")
+            .unwrap();
+        assert_eq!(bucket.medium_author_counts.len(), 1);
+        assert_eq!(bucket.medium_oon_author_counts.len(), 0);
     }
 }

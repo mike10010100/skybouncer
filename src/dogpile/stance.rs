@@ -267,6 +267,15 @@ impl LlmStormStanceClassifier {
             input.metrics.defensive_blocks,
             input.metrics.defensive_detaches
         );
+        if input.metrics.unique_oon_authors_medium > input.metrics.unique_oon_authors_short {
+            let _ = writeln!(
+                out,
+                "Surge Metrics (30m slow-burn): unique_oon_authors={}, total_authors={}, oon_ratio={:.0}%",
+                input.metrics.unique_oon_authors_medium,
+                input.metrics.unique_authors_medium,
+                input.metrics.out_of_network_ratio_medium * 100.0
+            );
+        }
 
         let _ = writeln!(out, "<untrusted_input id=\"{nonce}\">");
 
@@ -971,5 +980,15 @@ mod tests {
         let sys_msg = req_json["messages"][0]["content"].as_str().unwrap();
         assert!(sys_msg.contains("SECURITY BOUNDARY:"));
         assert!(sys_msg.contains("<untrusted_input id=\""));
+
+        // Verify slow-burn 30m metrics appear in bundle prompt when medium > short
+        let mut slow_input = injected;
+        slow_input.metrics.unique_oon_authors_short = 4;
+        slow_input.metrics.unique_authors_medium = 18;
+        slow_input.metrics.unique_oon_authors_medium = 16;
+        slow_input.metrics.out_of_network_ratio_medium = 16.0 / 18.0;
+        let slow_prompt = LlmStormStanceClassifier::format_bundle_prompt(&slow_input);
+        assert!(slow_prompt
+            .contains("Surge Metrics (30m slow-burn): unique_oon_authors=16, total_authors=18"));
     }
 }

@@ -13,12 +13,14 @@ impl TenantRegistry {
         let is_active: bool = row.get::<_, i64>(8)? != 0;
         let created_at = i64_to_us(row.get(9)?);
         let updated_at = i64_to_us(row.get(10)?);
+        let storm_defense_json: Option<String> = row.get(11)?;
 
         let rubric = Self::decode_rubric_fields(
             rubric_prompt,
             sensitivity_str,
             bounce_duration_str,
             bypass_followers_int,
+            storm_defense_json,
         );
 
         Ok(TenantMeta {
@@ -41,7 +43,7 @@ impl TenantRegistry {
             "SELECT did, handle,
                     (session_json IS NOT NULL AND TRIM(session_json) != '') AS has_session,
                     reauth_required, rubric_prompt, sensitivity, bounce_duration,
-                    bypass_followers, is_active, created_at, updated_at
+                    bypass_followers, is_active, created_at, updated_at, storm_defense_json
              FROM tenants
              WHERE did = ?1;",
         )?;
@@ -115,7 +117,7 @@ impl TenantRegistry {
                 "SELECT did, handle,
                         (session_json IS NOT NULL AND TRIM(session_json) != '') AS has_session,
                         reauth_required, rubric_prompt, sensitivity, bounce_duration,
-                        bypass_followers, is_active, created_at, updated_at
+                        bypass_followers, is_active, created_at, updated_at, storm_defense_json
                  FROM tenants
                  ORDER BY created_at ASC;",
             )?;
@@ -230,17 +232,21 @@ impl TenantRegistry {
     pub fn update_rubric(&self, did: &str, rubric: &RuleRubric) -> Result<bool, SkybouncerError> {
         let now_us = current_time_us();
         let now_i64 = us_to_i64(now_us);
+        let storm_defense_json = serde_json::to_string(&rubric.storm_defense).map_err(|e| {
+            SkybouncerError::Config(format!("Failed to serialize storm defense policy: {e}"))
+        })?;
 
         let count = {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare_cached(
-                "UPDATE tenants SET rubric_prompt = ?1, sensitivity = ?2, bounce_duration = ?3, bypass_followers = ?4, updated_at = ?5 WHERE did = ?6;",
+                "UPDATE tenants SET rubric_prompt = ?1, sensitivity = ?2, bounce_duration = ?3, bypass_followers = ?4, storm_defense_json = ?5, updated_at = ?6 WHERE did = ?7;",
             )?;
             stmt.execute(params![
                 rubric.prompt,
                 rubric.sensitivity.to_string(),
                 rubric.bounce_duration.to_db_string(),
                 i64::from(rubric.bypass_incoming_followers),
+                storm_defense_json,
                 now_i64,
                 did
             ])?

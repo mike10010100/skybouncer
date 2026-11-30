@@ -12,8 +12,9 @@ pub mod tracker;
 pub mod types;
 
 pub use gates::{
-    apply_postgate_detach, apply_threadgate, parse_owned_post_uri, remove_threadgate,
-    PostgateRecord, ThreadgatePolicy, ThreadgateRecord, MAX_DETACHED_EMBEDDING_URIS,
+    apply_postgate_detach, apply_threadgate, apply_threadgate_if_absent, parse_owned_post_uri,
+    remove_threadgate, remove_threadgate_if_cid_matches, AutoUnlockOutcome, PostgateRecord,
+    ThreadgatePolicy, ThreadgateRecord, MAX_DETACHED_EMBEDDING_URIS,
 };
 pub use math::{
     canonical_focal_post_uri, compute_burst_acceleration, compute_composite_score,
@@ -27,6 +28,6 @@ pub use stance::{
 pub use tracker::DogpileTracker;
 pub use types::{
     CatalystInfo, DigestBounceSummary, DogpileConfig, PostEngagementSnapshot, SampleReply,
-    StormDigestNotification, StormEvent, StormMetrics, StormNotification, StormSeverity,
-    StormStanceVerdict, StormStatus, SurgeCandidate,
+    StormDefensePolicy, StormDigestNotification, StormEvent, StormMetrics, StormNotification,
+    StormSeverity, StormStanceVerdict, StormStatus, SurgeCandidate,
 };

@@ -143,6 +143,18 @@ impl SkybouncerEngine {
         self.rubric()
     }
 
+    /// Retrieves the effective moderation rubric for live interaction enforcement on `did`,
+    /// tightening sensitivity by one notch (`Low -> Medium`, `Medium -> High`) while Storm Mode
+    /// is active and `storm_defense.auto_tighten_sensitivity` is enabled.
+    #[must_use]
+    pub fn effective_rubric_for(&self, did: &str) -> RuleRubric {
+        let mut rubric = self.rubric_for(did);
+        if rubric.storm_defense.auto_tighten_sensitivity && self.is_storm_mode_active(did) {
+            rubric.sensitivity = rubric.sensitivity.tightened();
+        }
+        rubric
+    }
+
     /// Resolves the [`PdsRepoClient`] for a specific protected user, failing closed if tenant resolution fails.
     ///
     /// # Errors

@@ -1,12 +1,12 @@
 use super::*;
 
 use crate::dogpile::{
-    apply_threadgate, compute_composite_score_with_metrics, compute_direct_ratio,
-    compute_dunk_ratio, compute_power_asymmetry, compute_structural_score,
+    apply_threadgate, apply_threadgate_if_absent, compute_composite_score_with_metrics,
+    compute_direct_ratio, compute_dunk_ratio, compute_power_asymmetry, compute_structural_score,
     gates::{apply_postgate_detach_detailed, is_valid_rkey},
-    parse_owned_post_uri, remove_threadgate, severity_from_score, CatalystInfo,
-    PostEngagementSnapshot, StormEvent, StormNotification, StormStanceInput, StormStanceVerdict,
-    StormStatus, SurgeCandidate, ThreadgatePolicy,
+    parse_owned_post_uri, remove_threadgate, remove_threadgate_if_cid_matches, severity_from_score,
+    AutoUnlockOutcome, CatalystInfo, PostEngagementSnapshot, StormEvent, StormNotification,
+    StormStanceInput, StormStanceVerdict, StormStatus, SurgeCandidate, ThreadgatePolicy,
 };
 
 struct InFlightStormGuard {
@@ -254,11 +254,13 @@ impl SkybouncerEngine {
             stance,
             bounces_during_storm: 0,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         };
 
         let (storm_id, created) = self.cache.upsert_active_storm_with_status(&event)?;
-        let persisted = self.cache.get_storm(storm_id)?.unwrap_or(StormEvent {
+        let mut persisted = self.cache.get_storm(storm_id)?.unwrap_or(StormEvent {
             id: storm_id,
             ..event
         });
@@ -275,7 +277,96 @@ impl SkybouncerEngine {
             now_us,
         );
 
-        if should_emit {
+        let base_rubric = self.rubric_for(&candidate.target_did);
+        let defense = base_rubric.storm_defense;
+        let mut auto_actions: Vec<String> = Vec::new();
+        let mut took_pds_action = false;
+
+        if defense.auto_tighten_sensitivity {
+            let tightened = base_rubric.sensitivity.tightened();
+            if tightened != base_rubric.sensitivity {
+                auto_actions.push(format!(
+                    "Sensitivity tightened ({} -> {}, reverts when storm ends)",
+                    base_rubric.sensitivity, tightened
+                ));
+            }
+        }
+
+        if !is_synthetic_mentions && persisted.severity >= defense.auto_shield_min_severity {
+            if defense.auto_detach_quotes
+                && !persisted.catalyst_qt_uris.is_empty()
+                && (!self.config.dry_run || persisted.postgate_detaches_applied == 0)
+            {
+                match self
+                    .detach_quotes_counting_new(
+                        &candidate.target_did,
+                        &persisted.focal_post_uri,
+                        Some(&persisted.catalyst_qt_uris),
+                        false,
+                    )
+                    .await
+                {
+                    Ok((_pg_uri, _canonical, _total_detached, newly_added)) if newly_added > 0 => {
+                        took_pds_action = true;
+                        auto_actions.push(format!(
+                            "Auto-detached {newly_added} catalyst quote-post(s)"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(
+                            storm_id,
+                            target = %candidate.target_did,
+                            focal = %persisted.focal_post_uri,
+                            error = %e,
+                            "Storm Mode auto-detach of catalyst quote-posts failed"
+                        );
+                    }
+                }
+            }
+
+            if defense.auto_lock_replies && !persisted.threadgate_applied {
+                match self
+                    .try_auto_lock_thread(
+                        &candidate.target_did,
+                        &persisted.focal_post_uri,
+                        defense.auto_lock_policy,
+                    )
+                    .await
+                {
+                    Ok(Some(_tg_uri)) => {
+                        took_pds_action = true;
+                        let unlock_note = if defense.auto_unlock_on_resolve {
+                            "; auto-unlocks when storm ends"
+                        } else {
+                            ""
+                        };
+                        auto_actions.push(format!(
+                            "Auto-locked replies ({}{unlock_note})",
+                            defense.auto_lock_policy.display_label()
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(
+                            storm_id,
+                            target = %candidate.target_did,
+                            focal = %persisted.focal_post_uri,
+                            error = %e,
+                            "Storm Mode auto-lock of replies failed"
+                        );
+                    }
+                }
+            }
+        }
+
+        if took_pds_action {
+            if let Ok(Some(reloaded)) = self.cache.get_storm(storm_id) {
+                persisted = reloaded;
+            }
+        }
+
+        if should_emit || took_pds_action {
             self.stats
                 .storm_alerts_emitted
                 .fetch_add(1, Ordering::Relaxed);
@@ -283,14 +374,16 @@ impl SkybouncerEngine {
                 storm_id,
                 target = %candidate.target_did,
                 focal = %candidate.focal_post_uri,
-                severity = %severity,
+                severity = %persisted.severity,
                 is_escalation,
+                auto_actions = ?auto_actions,
                 composite = %persisted.metrics.composite_score,
                 "🌪️ Confirmed dogpile storm; Storm Mode activated"
             );
             let _ = self.storm_notifier.send(StormNotification {
                 storm: persisted.clone(),
                 is_escalation,
+                auto_actions,
             });
         }
 
@@ -301,6 +394,10 @@ impl SkybouncerEngine {
     /// resolves expired `'active'` rows in SQLite and rehydrates unexpired ones
     /// into [`DogpileTracker`] so Storm Mode, digest suppression, and 3x rate-limit
     /// headroom survive restarts cleanly.
+    ///
+    /// Expired storms that still hold a Skybouncer-applied auto-threadgate (with
+    /// `auto_unlock_on_resolve` enabled) are rehydrated at `expires_at_us = now_us` so the
+    /// first async maintenance tick resolves them and performs CID-verified auto-unlock.
     pub(super) fn reconcile_storms_on_startup(&self) {
         if !self.config.dogpile_config.enabled {
             return;
@@ -317,12 +414,29 @@ impl SkybouncerEngine {
         for storm in active_storms {
             let expires_at_us = storm.updated_at_us.saturating_add(ttl_us);
             if expires_at_us <= now_us {
-                let _ = self.cache.update_storm_status(
-                    Some(&storm.target_did),
-                    storm.id,
-                    StormStatus::Resolved,
-                    Some(now_us),
-                );
+                let needs_auto_unlock = storm.auto_threadgate_applied
+                    && storm.threadgate_applied
+                    && self
+                        .rubric_for(&storm.target_did)
+                        .storm_defense
+                        .auto_unlock_on_resolve;
+                if needs_auto_unlock {
+                    self.dogpile_tracker.rehydrate_storm(
+                        &storm.target_did,
+                        &storm.focal_post_uri,
+                        storm.id,
+                        storm.severity,
+                        storm.updated_at_us,
+                        now_us,
+                    );
+                } else {
+                    let _ = self.cache.update_storm_status(
+                        Some(&storm.target_did),
+                        storm.id,
+                        StormStatus::Resolved,
+                        Some(now_us),
+                    );
+                }
             } else {
                 self.dogpile_tracker.rehydrate_storm(
                     &storm.target_did,
@@ -336,14 +450,18 @@ impl SkybouncerEngine {
         }
     }
 
-    /// Expires stale storms/manual toggles and flushes due Storm Mode bounce digests.
-    ///
-    /// # Errors
-    /// Returns [`SkybouncerError::Database`] if resolving expired storms in SQLite fails.
-    pub fn flush_storm_maintenance(&self) -> Result<(), SkybouncerError> {
+    fn flush_storm_maintenance_returning_expired(
+        &self,
+    ) -> Result<Vec<StormEvent>, SkybouncerError> {
         let now_us = monotonic_time_us();
         let (expired, digests) = self.dogpile_tracker.prune_and_expire(now_us);
+        let mut to_auto_unlock = Vec::new();
         for (target_did, _focal_uri, storm_id) in expired {
+            if let Ok(Some(storm)) = self.cache.get_storm(storm_id) {
+                if storm.auto_threadgate_applied && storm.threadgate_applied {
+                    to_auto_unlock.push(storm);
+                }
+            }
             let _ = self.cache.update_storm_status(
                 Some(&target_did),
                 storm_id,
@@ -354,7 +472,106 @@ impl SkybouncerEngine {
         for digest in digests {
             let _ = self.storm_digest_notifier.send(digest);
         }
+        Ok(to_auto_unlock)
+    }
+
+    /// Expires stale storms/manual toggles and flushes due Storm Mode bounce digests
+    /// synchronously (without performing PDS auto-unlock I/O).
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Database`] if resolving expired storms in SQLite fails.
+    pub fn flush_storm_maintenance(&self) -> Result<(), SkybouncerError> {
+        let _ = self.flush_storm_maintenance_returning_expired()?;
         Ok(())
+    }
+
+    /// Expires stale storms/manual toggles, flushes due Storm Mode bounce digests, and
+    /// safely auto-unlocks any unmodified Skybouncer-applied threadgates on resolved storms.
+    ///
+    /// Returns the number of auto-locked threads unlocked on PDS.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Database`] if resolving expired storms in SQLite fails.
+    pub async fn flush_storm_maintenance_async(&self) -> Result<usize, SkybouncerError> {
+        let candidates = self.flush_storm_maintenance_returning_expired()?;
+        let mut unlocked = 0usize;
+        for storm in candidates {
+            if self.try_auto_unlock_storm(&storm).await {
+                unlocked = unlocked.saturating_add(1);
+            }
+        }
+        Ok(unlocked)
+    }
+
+    /// Safely auto-unlocks a Skybouncer-applied threadgate for `storm` when
+    /// `auto_unlock_on_resolve` is enabled and the PDS threadgate CID still matches.
+    ///
+    /// Returns `true` if a threadgate was removed from PDS.
+    pub async fn try_auto_unlock_storm(&self, storm: &StormEvent) -> bool {
+        if !storm.auto_threadgate_applied
+            || !storm.threadgate_applied
+            || storm.focal_post_uri.ends_with("/_mentions")
+        {
+            return false;
+        }
+        if !self
+            .rubric_for(&storm.target_did)
+            .storm_defense
+            .auto_unlock_on_resolve
+        {
+            return false;
+        }
+
+        let target_did = storm.target_did.as_str();
+        let focal_uri = storm.focal_post_uri.as_str();
+        let expected_cid = storm.auto_threadgate_cid.as_deref();
+
+        let res = self
+            .with_pds_client_401_retry(target_did, |pds_client| async move {
+                remove_threadgate_if_cid_matches(
+                    &pds_client,
+                    target_did,
+                    focal_uri,
+                    expected_cid,
+                    self.config.dry_run,
+                )
+                .await
+            })
+            .await;
+
+        match res {
+            Ok(AutoUnlockOutcome::Unlocked) => {
+                let _ = self
+                    .cache
+                    .mark_storm_threadgate_applied(target_did, focal_uri, false);
+                true
+            }
+            Ok(AutoUnlockOutcome::AlreadyAbsent) => {
+                let _ = self
+                    .cache
+                    .mark_storm_threadgate_applied(target_did, focal_uri, false);
+                false
+            }
+            Ok(AutoUnlockOutcome::PreservedUserModified) => {
+                let _ = self
+                    .cache
+                    .mark_storm_threadgate_applied(target_did, focal_uri, true);
+                false
+            }
+            Err(e) => {
+                self.stats
+                    .errors_encountered
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    storm_id = storm.id,
+                    target = %target_did,
+                    focal = %focal_uri,
+                    error = %e,
+                    "Failed to auto-unlock Storm Mode threadgate"
+                );
+                false
+            }
+        }
     }
 
     /// Lists dogpile storm events optionally scoped to `target_did`.
@@ -417,6 +634,31 @@ impl SkybouncerEngine {
         }
     }
 
+    /// Manually activates or deactivates Storm Mode for `target_did` and, when turning
+    /// Storm Mode off, safely auto-unlocks any unmodified Skybouncer-applied threadgates
+    /// on resolved storms for `target_did`.
+    ///
+    /// Returns the number of auto-locked threads unlocked on PDS.
+    pub async fn set_storm_mode_async(&self, target_did: &str, enabled: bool) -> usize {
+        let active_before = if !enabled {
+            self.cache
+                .list_storms(Some(target_did), true, 200)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.set_storm_mode(target_did, enabled);
+        let mut unlocked = 0usize;
+        if !enabled {
+            for storm in active_before {
+                if self.try_auto_unlock_storm(&storm).await {
+                    unlocked = unlocked.saturating_add(1);
+                }
+            }
+        }
+        unlocked
+    }
+
     /// Dismisses an active storm by ID (optionally verifying ownership by `target_did`).
     ///
     /// # Errors
@@ -453,6 +695,33 @@ impl SkybouncerEngine {
             let _ = self.storm_digest_notifier.send(digest);
         }
         Ok(updated)
+    }
+
+    /// Dismisses an active storm by ID and safely auto-unlocks its Skybouncer-applied
+    /// threadgate if `auto_unlock_on_resolve` is enabled and the CID still matches.
+    ///
+    /// Returns `(dismissed, auto_unlocked)`.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Database`] on cache failure or [`SkybouncerError::Config`]
+    /// if a non-admin attempts to dismiss another user's storm.
+    pub async fn dismiss_storm_async(
+        &self,
+        caller_target_did: Option<&str>,
+        storm_id: i64,
+    ) -> Result<(bool, bool), SkybouncerError> {
+        let storm_opt = self.cache.get_storm(storm_id)?;
+        let dismissed = self.dismiss_storm(caller_target_did, storm_id)?;
+        let auto_unlocked = if dismissed {
+            if let Some(storm) = storm_opt {
+                self.try_auto_unlock_storm(&storm).await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Ok((dismissed, auto_unlocked))
     }
 
     /// Resolves a user-supplied post AT-URI, Bluesky web URL (including `@handle` URLs),
@@ -574,6 +843,55 @@ impl SkybouncerEngine {
         Ok(canonical_post_uri)
     }
 
+    /// Automatically applies a reply threadgate on `protected_did`'s post **only if** no
+    /// manual threadgate already exists on PDS, persisting the resulting CID so Storm Mode
+    /// can safely auto-unlock it when the storm resolves.
+    async fn try_auto_lock_thread(
+        &self,
+        protected_did: &str,
+        post_uri_or_rkey: &str,
+        policy: ThreadgatePolicy,
+    ) -> Result<Option<String>, SkybouncerError> {
+        let (canonical_post_uri, _) = self
+            .resolve_owned_post_uri(protected_did, post_uri_or_rkey)
+            .await?;
+        let created = self
+            .with_pds_client_401_retry(protected_did, |pds_client| {
+                let post_uri_ref = canonical_post_uri.as_str();
+                async move {
+                    apply_threadgate_if_absent(
+                        &pds_client,
+                        protected_did,
+                        post_uri_ref,
+                        policy,
+                        self.config.dry_run,
+                    )
+                    .await
+                }
+            })
+            .await
+            .inspect_err(|_| {
+                self.stats
+                    .errors_encountered
+                    .fetch_add(1, Ordering::Relaxed);
+            })?;
+
+        match created {
+            Some((tg_uri, cid)) => {
+                self.stats
+                    .threadgates_applied
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = self.cache.mark_storm_auto_threadgate(
+                    protected_did,
+                    &canonical_post_uri,
+                    Some(&cid),
+                );
+                Ok(Some(tg_uri))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Detaches quote-posts (and/or disables all quotes) on `protected_did`'s post via
     /// `app.bsky.feed.postgate`.
     ///
@@ -590,6 +908,24 @@ impl SkybouncerEngine {
         qt_uris: Option<&[String]>,
         disable_all_quotes: bool,
     ) -> Result<(String, String, usize), SkybouncerError> {
+        let (pg_uri, canonical_post_uri, total_detached, _newly_added) = self
+            .detach_quotes_counting_new(
+                protected_did,
+                post_uri_or_rkey,
+                qt_uris,
+                disable_all_quotes,
+            )
+            .await?;
+        Ok((pg_uri, canonical_post_uri, total_detached))
+    }
+
+    async fn detach_quotes_counting_new(
+        &self,
+        protected_did: &str,
+        post_uri_or_rkey: &str,
+        qt_uris: Option<&[String]>,
+        disable_all_quotes: bool,
+    ) -> Result<(String, String, usize, usize), SkybouncerError> {
         let (canonical_post_uri, _) = self
             .resolve_owned_post_uri(protected_did, post_uri_or_rkey)
             .await?;
@@ -662,6 +998,6 @@ impl SkybouncerEngine {
             );
         }
 
-        Ok((pg_uri, canonical_post_uri, total_detached))
+        Ok((pg_uri, canonical_post_uri, total_detached, newly_added))
     }
 }

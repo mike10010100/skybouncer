@@ -177,6 +177,9 @@ pub struct RulesResponse {
     /// Whether accounts following the protected user bypass moderation evaluation.
     #[serde(default = "default_true")]
     pub bypass_incoming_followers: bool,
+    /// Active Storm Mode defense policy (sensitivity tightening and opt-in PDS shields).
+    #[serde(default)]
+    pub storm_defense: crate::dogpile::StormDefensePolicy,
 }
 
 /// Request payload to update the moderation rubric prompt and/or sensitivity.
@@ -194,6 +197,9 @@ pub struct UpdateRulesRequest {
     /// Optional updated incoming-follower bypass toggle.
     #[serde(default)]
     pub bypass_incoming_followers: Option<bool>,
+    /// Optional updated Storm Mode defense policy.
+    #[serde(default)]
+    pub storm_defense: Option<crate::dogpile::StormDefensePolicy>,
 }
 
 /// Query parameters for fetching bounced accounts.

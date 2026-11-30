@@ -1932,4 +1932,108 @@ mod tests {
         registry.remove(did).unwrap();
         assert!(registry.get_status(did).unwrap().is_none());
     }
+
+    #[test]
+    fn test_tenant_v1_to_v2_migration_and_storm_defense_persistence() {
+        let _env_guard = crate::crypto::test_env_lock();
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a v1 schema DB lacking `storm_defense_json`
+        conn.execute_batch(
+            "CREATE TABLE tenants (
+                did TEXT PRIMARY KEY,
+                handle TEXT,
+                session_json TEXT,
+                rubric_prompt TEXT,
+                sensitivity TEXT,
+                bounce_duration TEXT,
+                bypass_followers INTEGER,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                handle_updated_at INTEGER,
+                reauth_required INTEGER NOT NULL DEFAULT 0,
+                reauth_notified_at INTEGER,
+                reauth_notify_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE web_sessions (
+                token TEXT PRIMARY KEY,
+                did TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE oauth_client_keys (
+                key_id TEXT PRIMARY KEY,
+                encrypted_key TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO tenants (did, handle, rubric_prompt, sensitivity, is_active, created_at, updated_at)
+            VALUES ('did:plc:legacy1', 'legacy.bsky.social', 'Block spam', 'medium', 1, 100, 100);",
+        )
+        .unwrap();
+        conn.pragma_update(
+            None,
+            "user_version",
+            crate::util::pack_schema_versions(1, 1),
+        )
+        .unwrap();
+
+        let shared = Arc::new(Mutex::new(conn));
+        let registry = TenantRegistry::from_connection(Arc::clone(&shared)).unwrap();
+
+        // Legacy tenant defaults to StormDefensePolicy::default()
+        let legacy_rubric = registry.get_rubric("did:plc:legacy1").unwrap().unwrap();
+        assert_eq!(
+            legacy_rubric.storm_defense,
+            crate::dogpile::StormDefensePolicy::default()
+        );
+
+        // Update storm_defense and verify persistence across update_rubric, get, get_rubric, and list_summaries
+        let custom_defense = crate::dogpile::StormDefensePolicy::default()
+            .with_auto_tighten_sensitivity(false)
+            .with_auto_detach_quotes(true)
+            .with_auto_lock_replies(true)
+            .with_auto_shield_min_severity(crate::dogpile::StormSeverity::High)
+            .with_auto_lock_policy(crate::dogpile::ThreadgatePolicy::Nobody)
+            .with_auto_unlock_on_resolve(false);
+        let updated = legacy_rubric.with_storm_defense(custom_defense);
+        assert!(registry.update_rubric("did:plc:legacy1", &updated).unwrap());
+        assert_eq!(
+            registry
+                .get("did:plc:legacy1")
+                .unwrap()
+                .unwrap()
+                .rubric
+                .unwrap()
+                .storm_defense,
+            custom_defense
+        );
+        assert_eq!(
+            registry
+                .get_rubric("did:plc:legacy1")
+                .unwrap()
+                .unwrap()
+                .storm_defense,
+            custom_defense
+        );
+        let summaries = registry.list_summaries().unwrap();
+        assert_eq!(
+            summaries[0].rubric.as_ref().unwrap().storm_defense,
+            custom_defense
+        );
+
+        // Resetting back to default via register_or_update overwrites stored JSON cleanly
+        let reset_tenant = Tenant::new("did:plc:legacy1").with_rubric(RuleRubric::new(
+            "Block spam",
+            crate::classifier::Sensitivity::Medium,
+        ));
+        registry.register_or_update(&reset_tenant).unwrap();
+        assert_eq!(
+            registry
+                .get_rubric("did:plc:legacy1")
+                .unwrap()
+                .unwrap()
+                .storm_defense,
+            crate::dogpile::StormDefensePolicy::default()
+        );
+    }
 }

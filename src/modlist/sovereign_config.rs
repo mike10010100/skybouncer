@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use skybase::repo::PdsRepoClient;
 
 use crate::classifier::{bounce_duration_from_db, sensitivity_from_db, RuleRubric};
+use crate::dogpile::StormDefensePolicy;
 use crate::error::SkybouncerError;
 use crate::types::{default_true, is_true};
 
@@ -36,6 +37,9 @@ pub struct SovereignConfigRecord {
     /// Defaults to `true` when absent, matching [`RuleRubric::bypass_incoming_followers`].
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub bypass_incoming_followers: bool,
+    /// Per-tenant active Storm Mode defense policy (omitted when identical to default).
+    #[serde(default, skip_serializing_if = "StormDefensePolicy::is_default")]
+    pub storm_defense: StormDefensePolicy,
     /// Optional AT-URI of the user's Skybouncer-managed moderation list (`app.bsky.graph.list`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mod_list_uri: Option<String>,
@@ -53,6 +57,7 @@ impl SovereignConfigRecord {
             sensitivity: rubric.sensitivity.as_str().to_string(),
             bounce_duration: Some(rubric.bounce_duration.to_db_string()),
             bypass_incoming_followers: rubric.bypass_incoming_followers,
+            storm_defense: rubric.storm_defense,
             mod_list_uri: None,
             updated_at: crate::types::now_iso8601(),
         }
@@ -80,6 +85,7 @@ impl SovereignConfigRecord {
             sensitivity,
             bounce_duration,
             bypass_incoming_followers: self.bypass_incoming_followers,
+            storm_defense: self.storm_defense,
         }
     }
 }
@@ -92,6 +98,8 @@ struct ListMetadata {
     bounce_duration: Option<String>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     bypass_incoming_followers: bool,
+    #[serde(default, skip_serializing_if = "StormDefensePolicy::is_default")]
+    storm_defense: StormDefensePolicy,
 }
 
 /// Encodes rubric parameters into moderation list description metadata.
@@ -110,6 +118,7 @@ pub fn format_list_description_with_rubric(base_description: &str, rubric: &Rule
         sensitivity: rubric.sensitivity.as_str().to_string(),
         bounce_duration: Some(rubric.bounce_duration.to_db_string()),
         bypass_incoming_followers: rubric.bypass_incoming_followers,
+        storm_defense: rubric.storm_defense,
     };
 
     let json_str = serde_json::to_string(&meta).unwrap_or_default();
@@ -182,6 +191,7 @@ pub fn extract_rubric_from_list_description(description: &str) -> Option<RuleRub
         sensitivity,
         bounce_duration,
         bypass_incoming_followers: meta.bypass_incoming_followers,
+        storm_defense: meta.storm_defense,
     })
 }
 
@@ -349,4 +359,45 @@ pub async fn publish_sovereign_config(
     rubric: &RuleRubric,
 ) -> Result<String, SkybouncerError> {
     publish_sovereign_config_with_options(pds_client, repo_did, rubric, None, None).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+mod tests {
+    use super::*;
+    use crate::classifier::Sensitivity;
+    use crate::dogpile::{StormSeverity, ThreadgatePolicy};
+
+    #[test]
+    fn sovereign_config_and_list_metadata_roundtrip_storm_defense() {
+        let default_rubric = RuleRubric::new("Block spam", Sensitivity::Medium);
+        let default_rec = SovereignConfigRecord::from_rubric(&default_rubric);
+        let default_json = serde_json::to_string(&default_rec).unwrap();
+        assert!(
+            !default_json.contains("stormDefense"),
+            "default storm_defense should be omitted from sovereign config JSON"
+        );
+        assert_eq!(
+            default_rec.to_rubric().storm_defense,
+            StormDefensePolicy::default()
+        );
+
+        let custom_defense = StormDefensePolicy::default()
+            .with_auto_tighten_sensitivity(false)
+            .with_auto_detach_quotes(true)
+            .with_auto_lock_replies(true)
+            .with_auto_shield_min_severity(StormSeverity::High)
+            .with_auto_lock_policy(ThreadgatePolicy::Nobody)
+            .with_auto_unlock_on_resolve(false);
+        let custom_rubric = default_rubric.with_storm_defense(custom_defense);
+        let custom_rec = SovereignConfigRecord::from_rubric(&custom_rubric);
+        let custom_json = serde_json::to_string(&custom_rec).unwrap();
+        assert!(custom_json.contains("stormDefense"));
+        let decoded: SovereignConfigRecord = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(decoded.to_rubric().storm_defense, custom_defense);
+
+        let desc = format_list_description_with_rubric("My list", &custom_rubric);
+        let extracted = extract_rubric_from_list_description(&desc).unwrap();
+        assert_eq!(extracted.storm_defense, custom_defense);
+    }
 }

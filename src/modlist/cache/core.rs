@@ -1,6 +1,6 @@
 use super::*;
 
-const CACHE_SCHEMA_VERSION: u16 = 1;
+const CACHE_SCHEMA_VERSION: u16 = 2;
 
 struct ImmediateTxGuard<'a> {
     conn: &'a Connection,
@@ -292,6 +292,8 @@ impl DeduplicationCache {
                 stance_json TEXT,
                 bounces_during_storm INTEGER NOT NULL DEFAULT 0,
                 threadgate_applied INTEGER NOT NULL DEFAULT 0,
+                auto_threadgate_applied INTEGER NOT NULL DEFAULT 0,
+                auto_threadgate_cid TEXT,
                 postgate_detaches_applied INTEGER NOT NULL DEFAULT 0
             );
             ",
@@ -336,6 +338,16 @@ impl DeduplicationCache {
                 "did_handles",
                 "handle_verified",
                 "ALTER TABLE did_handles ADD COLUMN handle_verified INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "dogpile_events",
+                "auto_threadgate_applied",
+                "ALTER TABLE dogpile_events ADD COLUMN auto_threadgate_applied INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "dogpile_events",
+                "auto_threadgate_cid",
+                "ALTER TABLE dogpile_events ADD COLUMN auto_threadgate_cid TEXT;",
             ),
         ];
         for &(table, col, sql) in alter_migrations {

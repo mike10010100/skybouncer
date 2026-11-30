@@ -6,8 +6,113 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dogpile::gates::ThreadgatePolicy;
 use crate::error::SkybouncerError;
 use crate::matcher::InteractionType;
+use crate::types::default_true;
+
+fn default_min_unique_authors_medium() -> usize {
+    15
+}
+
+fn default_auto_shield_severity() -> StormSeverity {
+    StormSeverity::Critical
+}
+
+/// Per-tenant active defense policy applied automatically while Storm Mode is active.
+///
+/// Sensitivity tightening is enabled by default and reverts automatically when Storm Mode ends.
+/// Sovereign PDS shields (`app.bsky.feed.postgate` quote detachment and `app.bsky.feed.threadgate`
+/// reply locking) are strictly opt-in and only activate at or above `auto_shield_min_severity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StormDefensePolicy {
+    /// Tighten moderation sensitivity by one notch (`Low -> Medium`, `Medium -> High`) while
+    /// Storm Mode is active, automatically reverting once Storm Mode subsides.
+    #[serde(default = "default_true")]
+    pub auto_tighten_sensitivity: bool,
+    /// Opt-in: automatically detach identified catalyst quote-posts (`app.bsky.feed.postgate`)
+    /// when a confirmed storm reaches `auto_shield_min_severity`.
+    #[serde(default)]
+    pub auto_detach_quotes: bool,
+    /// Opt-in: automatically apply a reply threadgate (`app.bsky.feed.threadgate`) on the focal
+    /// post when a confirmed storm reaches `auto_shield_min_severity` (never overwrites an
+    /// existing manual threadgate).
+    #[serde(default)]
+    pub auto_lock_replies: bool,
+    /// Minimum storm severity required before opt-in PDS shields (auto-detach / auto-lock) trigger.
+    #[serde(default = "default_auto_shield_severity")]
+    pub auto_shield_min_severity: StormSeverity,
+    /// Reply restriction policy used when `auto_lock_replies` automatically applies a threadgate.
+    #[serde(default)]
+    pub auto_lock_policy: ThreadgatePolicy,
+    /// Automatically remove Skybouncer-applied auto-threadgates once the storm resolves or is
+    /// exited, provided the user has not edited the threadgate on Bluesky (verified via CID).
+    #[serde(default = "default_true")]
+    pub auto_unlock_on_resolve: bool,
+}
+
+impl Default for StormDefensePolicy {
+    fn default() -> Self {
+        Self {
+            auto_tighten_sensitivity: true,
+            auto_detach_quotes: false,
+            auto_lock_replies: false,
+            auto_shield_min_severity: StormSeverity::Critical,
+            auto_lock_policy: ThreadgatePolicy::FollowingOnly,
+            auto_unlock_on_resolve: true,
+        }
+    }
+}
+
+impl StormDefensePolicy {
+    /// Returns `true` if every field matches [`Self::default`].
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Sets whether Storm Mode automatically tightens sensitivity by one notch.
+    #[must_use]
+    pub fn with_auto_tighten_sensitivity(mut self, enabled: bool) -> Self {
+        self.auto_tighten_sensitivity = enabled;
+        self
+    }
+
+    /// Sets whether severe storms automatically detach catalyst quote-posts.
+    #[must_use]
+    pub fn with_auto_detach_quotes(mut self, enabled: bool) -> Self {
+        self.auto_detach_quotes = enabled;
+        self
+    }
+
+    /// Sets whether severe storms automatically lock replies on the focal post.
+    #[must_use]
+    pub fn with_auto_lock_replies(mut self, enabled: bool) -> Self {
+        self.auto_lock_replies = enabled;
+        self
+    }
+
+    /// Sets the minimum [`StormSeverity`] required for opt-in auto-detach / auto-lock shields.
+    #[must_use]
+    pub fn with_auto_shield_min_severity(mut self, severity: StormSeverity) -> Self {
+        self.auto_shield_min_severity = severity;
+        self
+    }
+
+    /// Sets the [`ThreadgatePolicy`] used when auto-locking replies.
+    #[must_use]
+    pub fn with_auto_lock_policy(mut self, policy: ThreadgatePolicy) -> Self {
+        self.auto_lock_policy = policy;
+        self
+    }
+
+    /// Sets whether Skybouncer auto-unlocks its own unmodified auto-threadgates when a storm ends.
+    #[must_use]
+    pub fn with_auto_unlock_on_resolve(mut self, enabled: bool) -> Self {
+        self.auto_unlock_on_resolve = enabled;
+        self
+    }
+}
 
 /// Configuration governing rolling-window surge tracking, structural scoring,
 /// LLM batch stance verification, alert cooldowns, and Storm Mode digesting.
@@ -19,8 +124,11 @@ pub struct DogpileConfig {
     pub short_window: Duration,
     /// Medium rolling baseline window duration (default: 1800s / 30 minutes).
     pub medium_window: Duration,
-    /// Minimum distinct interaction authors in `short_window` to trigger Stage 2 enrichment.
+    /// Minimum distinct out-of-network authors in `short_window` to trigger Stage 2 enrichment.
     pub min_unique_authors: usize,
+    /// Minimum distinct out-of-network authors in `medium_window` to trigger slow-burn Stage 2 enrichment.
+    #[serde(default = "default_min_unique_authors_medium")]
+    pub min_unique_authors_medium: usize,
     /// Minimum fraction of out-of-network authors (`[0.0, 1.0]`) to qualify as an external surge.
     pub min_out_of_network_ratio: f64,
     /// Minimum interval before re-emitting an alert for the same focal post unless severity escalates.
@@ -56,6 +164,7 @@ impl Default for DogpileConfig {
             short_window: Duration::from_secs(300),
             medium_window: Duration::from_secs(1800),
             min_unique_authors: 10,
+            min_unique_authors_medium: 15,
             min_out_of_network_ratio: 0.70,
             alert_cooldown: Duration::from_secs(1800),
             storm_mode_ttl: Duration::from_secs(1800),
@@ -135,6 +244,23 @@ impl DogpileConfig {
         )
         .max(5);
 
+        let min_unique_authors = crate::env::parsed_or(
+            &[
+                "SKYBOUNCER_DOGPILE_MIN_UNIQUE_AUTHORS",
+                "DOGPILE_MIN_UNIQUE_AUTHORS",
+            ],
+            d.min_unique_authors,
+        )
+        .max(2);
+        let min_unique_authors_medium = crate::env::parsed_or(
+            &[
+                "SKYBOUNCER_DOGPILE_MIN_UNIQUE_AUTHORS_MEDIUM",
+                "DOGPILE_MIN_UNIQUE_AUTHORS_MEDIUM",
+            ],
+            d.min_unique_authors_medium.max(min_unique_authors),
+        )
+        .max(min_unique_authors);
+
         Self {
             enabled: crate::env::bool_or(
                 &["SKYBOUNCER_DOGPILE_ENABLED", "DOGPILE_ENABLED"],
@@ -142,14 +268,8 @@ impl DogpileConfig {
             ),
             short_window: Duration::from_secs(short_secs),
             medium_window: Duration::from_secs(medium_secs),
-            min_unique_authors: crate::env::parsed_or(
-                &[
-                    "SKYBOUNCER_DOGPILE_MIN_UNIQUE_AUTHORS",
-                    "DOGPILE_MIN_UNIQUE_AUTHORS",
-                ],
-                d.min_unique_authors,
-            )
-            .max(2),
+            min_unique_authors,
+            min_unique_authors_medium,
             min_out_of_network_ratio: sanitize_finite_unit(
                 crate::env::parsed_or(
                     &[
@@ -262,6 +382,20 @@ impl DogpileConfig {
     #[must_use]
     pub fn with_min_unique_authors(mut self, min_authors: usize) -> Self {
         self.min_unique_authors = min_authors.max(1);
+        if self.min_unique_authors_medium < self.min_unique_authors {
+            self.min_unique_authors_medium = self
+                .min_unique_authors
+                .saturating_mul(3)
+                .div_ceil(2)
+                .max(self.min_unique_authors.saturating_add(1));
+        }
+        self
+    }
+
+    /// Sets the minimum unique out-of-network author count in `medium_window` for slow-burn detection.
+    #[must_use]
+    pub fn with_min_unique_authors_medium(mut self, min_authors: usize) -> Self {
+        self.min_unique_authors_medium = min_authors.max(1);
         self
     }
 
@@ -567,6 +701,12 @@ pub struct StormMetrics {
     pub unique_authors_short: usize,
     /// Distinct out-of-network interaction authors within `short_window`.
     pub unique_oon_authors_short: usize,
+    /// Distinct interaction authors within `medium_window` (slow-burn tracking).
+    #[serde(default)]
+    pub unique_authors_medium: usize,
+    /// Distinct out-of-network interaction authors within `medium_window` (slow-burn tracking).
+    #[serde(default)]
+    pub unique_oon_authors_medium: usize,
     /// Replies (direct + thread) observed in `short_window`.
     pub reply_count_short: usize,
     /// Quote posts observed in `short_window`.
@@ -575,6 +715,9 @@ pub struct StormMetrics {
     pub mention_count_short: usize,
     /// Fraction of unique authors in `short_window` outside Target's follow/follower graph.
     pub out_of_network_ratio: f64,
+    /// Fraction of unique authors in `medium_window` outside Target's follow/follower graph.
+    #[serde(default)]
+    pub out_of_network_ratio_medium: f64,
     /// Ratio `(replies + quotes) / (likes + reposts + 1.0)` on the focal post.
     pub direct_ratio: f64,
     /// Maximum `catalyst_likes / (root_likes + 1.0)` across recent quote posts.
@@ -665,6 +808,14 @@ pub struct StormEvent {
     pub bounces_during_storm: u64,
     /// Whether an `app.bsky.feed.threadgate` was applied to this focal post via Skybouncer.
     pub threadgate_applied: bool,
+    /// Whether the active threadgate on this storm was applied automatically by Storm Mode
+    /// (eligible for safe CID-verified auto-unlock when the storm subsides).
+    #[serde(default)]
+    pub auto_threadgate_applied: bool,
+    /// Record CID of the threadgate written automatically by Storm Mode, used to verify the
+    /// user has not manually modified the threadgate before auto-unlocking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_threadgate_cid: Option<String>,
     /// Number of quote-post URIs detached via `app.bsky.feed.postgate` through Skybouncer.
     pub postgate_detaches_applied: u64,
 }
@@ -676,6 +827,9 @@ pub struct StormNotification {
     pub storm: StormEvent,
     /// `true` if this notification represents an escalation of an already-active storm.
     pub is_escalation: bool,
+    /// Human-readable summary lines describing automated Storm Mode defenses applied on trigger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_actions: Vec<String>,
 }
 
 /// Summary of a single bounced account included inside a Storm Mode DM digest.
@@ -803,5 +957,39 @@ mod tests {
         assert_eq!(v_nan.confidence, 0.0);
         let v_hi = StormStanceVerdict::new(false, 4.2, "benign_viral", "sum", "m");
         assert_eq!(v_hi.confidence, 1.0);
+    }
+
+    #[test]
+    fn storm_defense_policy_defaults_builders_and_serde_roundtrip() {
+        let def = StormDefensePolicy::default();
+        assert!(def.is_default());
+        assert!(def.auto_tighten_sensitivity);
+        assert!(!def.auto_detach_quotes);
+        assert!(!def.auto_lock_replies);
+        assert_eq!(def.auto_shield_min_severity, StormSeverity::Critical);
+        assert_eq!(def.auto_lock_policy, ThreadgatePolicy::FollowingOnly);
+        assert!(def.auto_unlock_on_resolve);
+
+        // Empty JSON deserializes cleanly to exact defaults
+        let from_empty: StormDefensePolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, def);
+
+        let custom = StormDefensePolicy::default()
+            .with_auto_tighten_sensitivity(false)
+            .with_auto_detach_quotes(true)
+            .with_auto_lock_replies(true)
+            .with_auto_shield_min_severity(StormSeverity::High)
+            .with_auto_lock_policy(ThreadgatePolicy::Nobody)
+            .with_auto_unlock_on_resolve(false);
+        assert!(!custom.is_default());
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: StormDefensePolicy = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+
+        // DogpileConfig slow-burn scaling invariant when raising short threshold
+        let scaled = DogpileConfig::default().with_min_unique_authors(20);
+        assert!(scaled.min_unique_authors_medium >= 30);
+        let explicit = scaled.with_min_unique_authors_medium(22);
+        assert_eq!(explicit.min_unique_authors_medium, 22);
     }
 }

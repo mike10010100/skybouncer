@@ -74,13 +74,24 @@ pub fn compute_burst_acceleration(
 /// target defensive distress, and high-asymmetry dunk bonus.
 #[must_use]
 pub fn compute_structural_score(metrics: &StormMetrics, config: &DogpileConfig) -> f64 {
-    let min_authors = (config.min_unique_authors.max(1) as f64) * 2.0;
-    let vel_norm = (metrics.unique_oon_authors_short as f64 / min_authors).clamp(0.0, 1.0);
-    let oon_norm = if metrics.out_of_network_ratio.is_nan() {
+    let min_authors_short = (config.min_unique_authors.max(1) as f64) * 2.0;
+    let vel_short = (metrics.unique_oon_authors_short as f64 / min_authors_short).clamp(0.0, 1.0);
+    let min_authors_medium = (config.min_unique_authors_medium.max(1) as f64) * 1.5;
+    let vel_medium =
+        (metrics.unique_oon_authors_medium as f64 / min_authors_medium).clamp(0.0, 1.0);
+    let vel_norm = vel_short.max(vel_medium);
+
+    let oon_short = if metrics.out_of_network_ratio.is_nan() {
         0.0
     } else {
         metrics.out_of_network_ratio.clamp(0.0, 1.0)
     };
+    let oon_medium = if metrics.out_of_network_ratio_medium.is_nan() {
+        0.0
+    } else {
+        metrics.out_of_network_ratio_medium.clamp(0.0, 1.0)
+    };
+    let oon_norm = oon_short.max(oon_medium);
     let direct_norm = if metrics.direct_ratio.is_nan() {
         0.0
     } else {
@@ -490,5 +501,55 @@ mod tests {
             (0.45 * 0.5 + 0.55 * 0.8)
         );
         assert_eq!(compute_burst_acceleration(0, 60.0, 100, 300.0), 0.0);
+    }
+
+    #[test]
+    fn structural_score_supports_slow_burn_medium_window_and_suppresses_benign_viral() {
+        let cfg = DogpileConfig::default();
+        // Slow-burn hostile trickle: 3 OON in 5m, 15 OON in 30m, high direct_ratio, zero burst_z
+        let hostile_slow_burn = StormMetrics {
+            unique_authors_short: 3,
+            unique_oon_authors_short: 3,
+            unique_authors_medium: 16,
+            unique_oon_authors_medium: 15,
+            out_of_network_ratio: 1.0,
+            out_of_network_ratio_medium: 15.0 / 16.0,
+            direct_ratio: 2.0,
+            burst_z_score: 0.0,
+            ..Default::default()
+        };
+        let score = compute_structural_score(&hostile_slow_burn, &cfg);
+        assert!(
+            score >= cfg.structural_trigger_score,
+            "hostile slow-burn should pass Stage 2 structural trigger (got {score})"
+        );
+
+        // Benign viral trickle over 30m: high likes -> low direct_ratio -> suppressed below 0.55
+        let benign_slow_burn = StormMetrics {
+            unique_authors_short: 4,
+            unique_oon_authors_short: 4,
+            unique_authors_medium: 30,
+            unique_oon_authors_medium: 30,
+            out_of_network_ratio: 1.0,
+            out_of_network_ratio_medium: 1.0,
+            direct_ratio: 0.1,
+            dunk_ratio: 0.0,
+            violation_rate: 0.0,
+            burst_z_score: 0.0,
+            ..Default::default()
+        };
+        let benign_score = compute_structural_score(&benign_slow_burn, &cfg);
+        assert!(
+            benign_score < cfg.structural_trigger_score,
+            "benign viral slow-burn should remain below Stage 2 structural trigger (got {benign_score})"
+        );
+
+        // NaN medium OON ratio is sanitized cleanly
+        let nan_medium = StormMetrics {
+            out_of_network_ratio: f64::NAN,
+            out_of_network_ratio_medium: f64::NAN,
+            ..Default::default()
+        };
+        assert_eq!(compute_structural_score(&nan_medium, &cfg), 0.0);
     }
 }

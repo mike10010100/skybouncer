@@ -921,7 +921,7 @@ impl SkybouncerEngine {
         // Tier 7: Primary Model Evaluation
         self.stats.model_evaluations.fetch_add(1, Ordering::Relaxed);
         self.stats.tier1_evaluations.fetch_add(1, Ordering::Relaxed);
-        let target_rubric = self.rubric_for(&target_did);
+        let target_rubric = self.effective_rubric_for(&target_did);
         let interaction = interaction.with_rubric(target_rubric.clone());
         // Check HTTP 500 circuit breaker before invoking backend
         {
@@ -1187,7 +1187,7 @@ impl SkybouncerEngine {
                 confidence,
                 reason,
             } => {
-                let rubric = self.rubric_for(&target_did);
+                let rubric = self.effective_rubric_for(&target_did);
                 let threshold = rubric.sensitivity.threshold();
                 if !rubric.meets_threshold(&category, confidence) {
                     self.stats
