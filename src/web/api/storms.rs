@@ -122,7 +122,10 @@ pub async fn toggle_storm_mode(
         "toggle Storm Mode",
     )?;
 
-    state.engine.set_storm_mode(&target_did, payload.enabled);
+    let _auto_unlocked = state
+        .engine
+        .set_storm_mode_async(&target_did, payload.enabled)
+        .await;
 
     Ok(Json(StormModeResponse {
         target_did: target_did.clone(),
@@ -156,9 +159,10 @@ pub async fn dismiss_storm(
         Some(caller_did.as_str())
     };
 
-    let dismissed = state
+    let (dismissed, _auto_unlocked) = state
         .engine
-        .dismiss_storm(owner_filter, payload.storm_id)
+        .dismiss_storm_async(owner_filter, payload.storm_id)
+        .await
         .map_err(|e| match e {
             SkybouncerError::Config(msg) => (StatusCode::FORBIDDEN, msg),
             other => {

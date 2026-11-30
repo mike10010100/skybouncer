@@ -2241,6 +2241,49 @@ fn test_ui_dom_and_javascript_contract_validation() {
         "DOM contract failure: saveRules must submit bypass_incoming_followers!"
     );
 
+    // 3c. Storm Mode Active Defenses fieldset & controls must exist in HTML and match Rust serde values.
+    for storm_ctrl_id in [
+        "storm-defense-fieldset",
+        "storm-auto-tighten-toggle",
+        "storm-auto-detach-toggle",
+        "storm-auto-lock-toggle",
+        "storm-auto-unlock-toggle",
+        "storm-min-severity-select",
+        "storm-lock-policy-select",
+    ] {
+        assert!(
+            html.contains(&format!("id=\"{storm_ctrl_id}\"")),
+            "DOM contract failure: missing Storm Mode defense control id={storm_ctrl_id}"
+        );
+        if storm_ctrl_id != "storm-defense-fieldset" {
+            assert!(
+                js.contains(storm_ctrl_id),
+                "DOM contract failure: dashboard.js missing wiring for id={storm_ctrl_id}"
+            );
+        }
+    }
+    for sev_opt in ["critical", "high", "elevated"] {
+        assert!(
+            serde_json::from_str::<skybouncer::dogpile::StormSeverity>(&format!("\"{sev_opt}\""))
+                .is_ok(),
+            "DOM contract failure: storm severity option {sev_opt} failed serde deserialization"
+        );
+    }
+    for pol_opt in [
+        "following_only",
+        "following_and_followers",
+        "mentions_only",
+        "nobody",
+    ] {
+        assert!(
+            serde_json::from_str::<skybouncer::dogpile::ThreadgatePolicy>(&format!(
+                "\"{pol_opt}\""
+            ))
+            .is_ok(),
+            "DOM contract failure: threadgate policy option {pol_opt} failed serde deserialization"
+        );
+    }
+
     // 4. Verify all preset buttons invoke defined RUBRIC_PRESETS and match Rust constants
     let presets_marker = "const RUBRIC_PRESETS = {";
     let presets_start = js
@@ -6712,4 +6755,137 @@ async fn test_api_bounces_server_side_search_and_pagination_ui_contract() {
             "DASHBOARD_JS missing pagination wiring for id={id}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_api_rules_storm_defense_roundtrip_and_me_status_exposure() {
+    let alice = "did:plc:alice";
+    let (engine, _cache, _pds, app) = setup_test_web_environment(alice).await;
+    engine
+        .tenant_registry()
+        .register_or_update(
+            &skybouncer::Tenant::new(alice)
+                .with_handle("alice.bsky.social")
+                .with_rubric(RuleRubric::new("Block spam", Sensitivity::Medium)),
+        )
+        .unwrap();
+    let tok = create_test_session(&engine, alice);
+
+    // 1. Default GET /api/rules includes default StormDefensePolicy
+    let get1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rules")
+                .header("cookie", format!("skybouncer_session={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get1.status(), StatusCode::OK);
+    let r1: RulesResponse = serde_json::from_slice(
+        &axum::body::to_bytes(get1.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        r1.storm_defense,
+        skybouncer::dogpile::StormDefensePolicy::default()
+    );
+
+    // 2. POST /api/rules persists custom StormDefensePolicy
+    let custom = skybouncer::dogpile::StormDefensePolicy::default()
+        .with_auto_tighten_sensitivity(false)
+        .with_auto_detach_quotes(true)
+        .with_auto_lock_replies(true)
+        .with_auto_shield_min_severity(skybouncer::dogpile::StormSeverity::High)
+        .with_auto_lock_policy(skybouncer::dogpile::ThreadgatePolicy::FollowingAndFollowers)
+        .with_auto_unlock_on_resolve(false);
+
+    let post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rules")
+                .header("cookie", format!("skybouncer_session={tok}"))
+                .header("origin", "http://127.0.0.1:3000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&serde_json::json!({
+                        "prompt": "Block spam and dogpiles",
+                        "sensitivity": "medium",
+                        "bounce_duration": "permanent",
+                        "bypass_incoming_followers": true,
+                        "storm_defense": custom
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::OK);
+    let r2: RulesResponse = serde_json::from_slice(
+        &axum::body::to_bytes(post.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r2.storm_defense, custom);
+
+    // 3. Subsequent GET /api/rules and GET /api/me return persisted custom policy
+    let get2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rules")
+                .header("cookie", format!("skybouncer_session={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let r3: RulesResponse = serde_json::from_slice(
+        &axum::body::to_bytes(get2.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r3.storm_defense, custom);
+
+    let me = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/me")
+                .header("cookie", format!("skybouncer_session={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let me_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(me.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        me_json["rubric"]["storm_defense"]["auto_detach_quotes"],
+        true
+    );
+    assert_eq!(
+        me_json["rubric"]["storm_defense"]["auto_lock_replies"],
+        true
+    );
+    assert_eq!(
+        me_json["rubric"]["storm_defense"]["auto_shield_min_severity"],
+        "high"
+    );
+    assert_eq!(
+        me_json["rubric"]["storm_defense"]["auto_lock_policy"],
+        "following_and_followers"
+    );
 }

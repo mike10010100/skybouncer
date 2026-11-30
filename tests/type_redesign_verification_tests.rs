@@ -1043,6 +1043,7 @@ async fn test_pipeline_typestate_compile_and_transition_invariants() {
         sensitivity: Sensitivity::Medium, // 0.75 threshold
         bounce_duration: skybouncer::classifier::BounceDuration::Permanent,
         bypass_incoming_followers: true,
+        storm_defense: skybouncer::dogpile::StormDefensePolicy::default(),
     };
 
     let actionable = evaluated.filter_actionable(&rubric);
@@ -1122,6 +1123,7 @@ fn test_sovereign_tenant_lifecycle_transitions() {
         sensitivity: Sensitivity::Medium,
         bounce_duration: skybouncer::classifier::BounceDuration::Permanent,
         bypass_incoming_followers: true,
+        storm_defense: skybouncer::dogpile::StormDefensePolicy::default(),
     };
 
     // Activate tenant
@@ -1333,6 +1335,7 @@ fn test_adversarial_paused_tenant_pds_client_resolution() {
         sensitivity: Sensitivity::Medium,
         bounce_duration: skybouncer::classifier::BounceDuration::Permanent,
         bypass_incoming_followers: true,
+        storm_defense: skybouncer::dogpile::StormDefensePolicy::default(),
     };
 
     tenant.activate(auth_session, rubric, 200);

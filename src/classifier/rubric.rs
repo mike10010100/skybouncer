@@ -1,6 +1,7 @@
 //! Moderation rule rubric and sensitivity threshold definitions.
 
 use crate::classifier::Verdict;
+use crate::dogpile::StormDefensePolicy;
 use crate::error::SkybouncerError;
 use crate::types::default_true;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,16 @@ impl Sensitivity {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+        }
+    }
+
+    /// Returns the sensitivity level tightened by one notch (`Low -> Medium`, `Medium -> High`,
+    /// `High -> High`), used when Storm Mode auto-tightening is active.
+    #[must_use]
+    pub const fn tightened(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium | Self::High => Self::High,
         }
     }
 }
@@ -335,6 +346,9 @@ pub struct RuleRubric {
     /// as accounts the protected user follows.
     #[serde(default = "default_true")]
     pub bypass_incoming_followers: bool,
+    /// Per-tenant active Storm Mode defense policy (sensitivity tightening and opt-in shields).
+    #[serde(default)]
+    pub storm_defense: StormDefensePolicy,
 }
 
 impl RuleRubric {
@@ -346,6 +360,7 @@ impl RuleRubric {
             sensitivity,
             bounce_duration: BounceDuration::Permanent,
             bypass_incoming_followers: true,
+            storm_defense: StormDefensePolicy::default(),
         }
     }
 
@@ -357,6 +372,7 @@ impl RuleRubric {
             sensitivity: Sensitivity::default(),
             bounce_duration: BounceDuration::Permanent,
             bypass_incoming_followers: true,
+            storm_defense: StormDefensePolicy::default(),
         }
     }
 
@@ -371,6 +387,13 @@ impl RuleRubric {
     #[must_use]
     pub fn with_bypass_incoming_followers(mut self, bypass: bool) -> Self {
         self.bypass_incoming_followers = bypass;
+        self
+    }
+
+    /// Sets the active Storm Mode defense policy for this rubric.
+    #[must_use]
+    pub fn with_storm_defense(mut self, storm_defense: StormDefensePolicy) -> Self {
+        self.storm_defense = storm_defense;
         self
     }
 
@@ -522,6 +545,7 @@ impl RuleRubric {
             sensitivity,
             bounce_duration,
             bypass_incoming_followers,
+            storm_defense: self.storm_defense,
         })
     }
 }
@@ -665,6 +689,7 @@ impl Default for RuleRubric {
             sensitivity: Sensitivity::Medium,
             bounce_duration: BounceDuration::Permanent,
             bypass_incoming_followers: true,
+            storm_defense: StormDefensePolicy::default(),
         }
     }
 }
@@ -978,5 +1003,25 @@ mod tests {
         assert!(RuleRubric::parse(&at_limit).is_ok());
         let over_limit = "a".repeat(MAX_RUBRIC_PROMPT_CHARS + 1);
         assert!(RuleRubric::parse(&over_limit).is_err());
+    }
+
+    #[test]
+    fn test_sensitivity_tightened_and_rubric_storm_defense_preserved() {
+        assert_eq!(Sensitivity::Low.tightened(), Sensitivity::Medium);
+        assert_eq!(Sensitivity::Medium.tightened(), Sensitivity::High);
+        assert_eq!(Sensitivity::High.tightened(), Sensitivity::High);
+
+        let custom_defense = StormDefensePolicy::default()
+            .with_auto_detach_quotes(true)
+            .with_auto_lock_replies(true)
+            .with_auto_shield_min_severity(crate::dogpile::StormSeverity::High);
+        let rubric =
+            RuleRubric::new("Block spam", Sensitivity::Low).with_storm_defense(custom_defense);
+        assert_eq!(rubric.storm_defense, custom_defense);
+        let updated = rubric
+            .parse_updating("Block spam and scams [sensitivity: medium]")
+            .unwrap();
+        assert_eq!(updated.sensitivity, Sensitivity::Medium);
+        assert_eq!(updated.storm_defense, custom_defense);
     }
 }

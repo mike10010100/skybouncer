@@ -8,7 +8,7 @@ use crate::dogpile::{
 const STORM_COLUMNS: &str = "id, target_did, target_handle, focal_post_uri, focal_post_snippet, \
     status, severity, started_at_us, updated_at_us, resolved_at_us, metrics_json, \
     catalyst_json, catalyst_qt_uris_json, stance_json, bounces_during_storm, \
-    threadgate_applied, postgate_detaches_applied";
+    threadgate_applied, postgate_detaches_applied, auto_threadgate_applied, auto_threadgate_cid";
 
 fn map_storm_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<StormEvent> {
     let status_str: String = row.get(5)?;
@@ -20,6 +20,8 @@ fn map_storm_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<StormEvent> {
     let bounces_raw: i64 = row.get(14)?;
     let threadgate_raw: i64 = row.get(15)?;
     let detaches_raw: i64 = row.get(16)?;
+    let auto_threadgate_raw: i64 = row.get(17)?;
+    let auto_threadgate_cid: Option<String> = row.get(18)?;
 
     let status = status_str
         .parse::<StormStatus>()
@@ -49,6 +51,8 @@ fn map_storm_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<StormEvent> {
         stance,
         bounces_during_storm: u64::try_from(bounces_raw.max(0)).unwrap_or(0),
         threadgate_applied: threadgate_raw != 0,
+        auto_threadgate_applied: auto_threadgate_raw != 0,
+        auto_threadgate_cid,
         postgate_detaches_applied: u64::try_from(detaches_raw.max(0)).unwrap_or(0),
     })
 }
@@ -140,8 +144,9 @@ impl DeduplicationCache {
                     target_did, target_handle, focal_post_uri, focal_post_snippet,
                     status, severity, started_at_us, updated_at_us, resolved_at_us,
                     metrics_json, catalyst_json, catalyst_qt_uris_json, stance_json,
-                    bounces_during_storm, threadgate_applied, postgate_detaches_applied
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);",
+                    bounces_during_storm, threadgate_applied, postgate_detaches_applied,
+                    auto_threadgate_applied, auto_threadgate_cid
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18);",
             )?;
             ins.execute(params![
                 event.target_did,
@@ -160,6 +165,8 @@ impl DeduplicationCache {
                 i64::try_from(event.bounces_during_storm).unwrap_or(i64::MAX),
                 i64::from(event.threadgate_applied),
                 i64::try_from(event.postgate_detaches_applied).unwrap_or(i64::MAX),
+                i64::from(event.auto_threadgate_applied),
+                event.auto_threadgate_cid,
             ])?;
             (tx.last_insert_rowid(), true)
         };
@@ -323,7 +330,9 @@ impl DeduplicationCache {
         Ok(())
     }
 
-    /// Marks `threadgate_applied` for storms targeting `(target_did, focal_post_uri)`.
+    /// Marks `threadgate_applied` for storms targeting `(target_did, focal_post_uri)` and
+    /// clears `auto_threadgate_applied` / `auto_threadgate_cid` so manual locks or unlocks
+    /// are never later auto-unlocked by Storm Mode.
     ///
     /// # Errors
     /// Returns [`SkybouncerError::Config`] if `target_did` is empty/whitespace,
@@ -338,10 +347,38 @@ impl DeduplicationCache {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "UPDATE dogpile_events
-             SET threadgate_applied = ?3
+             SET threadgate_applied = ?3,
+                 auto_threadgate_applied = 0,
+                 auto_threadgate_cid = NULL
              WHERE target_did = ?1 AND focal_post_uri = ?2;",
         )?;
         let _ = stmt.execute(params![target_did, focal_post_uri, i64::from(applied)])?;
+        Ok(())
+    }
+
+    /// Marks that Storm Mode automatically applied an `app.bsky.feed.threadgate` record
+    /// with the given `cid` on `(target_did, focal_post_uri)`.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError::Config`] if `target_did` is empty/whitespace,
+    /// or [`SkybouncerError::Database`] if the SQLite update fails.
+    pub fn mark_storm_auto_threadgate(
+        &self,
+        target_did: &str,
+        focal_post_uri: &str,
+        cid: Option<&str>,
+    ) -> Result<(), SkybouncerError> {
+        let target_did = crate::util::require_non_empty_did(target_did, "target_did")?;
+        let clean_cid = cid.map(str::trim).filter(|c| !c.is_empty());
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "UPDATE dogpile_events
+             SET threadgate_applied = 1,
+                 auto_threadgate_applied = 1,
+                 auto_threadgate_cid = ?3
+             WHERE target_did = ?1 AND focal_post_uri = ?2 AND status = 'active';",
+        )?;
+        let _ = stmt.execute(params![target_did, focal_post_uri, clean_cid])?;
         Ok(())
     }
 

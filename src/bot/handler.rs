@@ -544,17 +544,27 @@ impl BotCommandHandler {
                     }
                     return self.cmd_storms(sender_did);
                 }
+                if (w2.eq_ignore_ascii_case("config")
+                    || w2.eq_ignore_ascii_case("policy")
+                    || w2.eq_ignore_ascii_case("settings"))
+                    && r2.is_empty()
+                {
+                    if !authorized {
+                        return Ok(self.unauthorized_response());
+                    }
+                    return self.cmd_storm_config(sender_did);
+                }
                 if w2.eq_ignore_ascii_case("on") && r2.is_empty() {
                     if !authorized {
                         return Ok(self.unauthorized_response());
                     }
-                    return self.cmd_storm_mode(sender_did, true);
+                    return self.cmd_storm_mode(sender_did, true).await;
                 }
                 if w2.eq_ignore_ascii_case("off") && r2.is_empty() {
                     if !authorized {
                         return Ok(self.unauthorized_response());
                     }
-                    return self.cmd_storm_mode(sender_did, false);
+                    return self.cmd_storm_mode(sender_did, false).await;
                 }
                 if w2.eq_ignore_ascii_case("mode") {
                     if let Some((w3, r3)) = w3_pair {
@@ -562,15 +572,29 @@ impl BotCommandHandler {
                             if !authorized {
                                 return Ok(self.unauthorized_response());
                             }
-                            return self.cmd_storm_mode(sender_did, true);
+                            return self.cmd_storm_mode(sender_did, true).await;
                         }
                         if w3.eq_ignore_ascii_case("off") && r3.is_empty() {
                             if !authorized {
                                 return Ok(self.unauthorized_response());
                             }
-                            return self.cmd_storm_mode(sender_did, false);
+                            return self.cmd_storm_mode(sender_did, false).await;
                         }
                     }
+                }
+                if w2.eq_ignore_ascii_case("tighten")
+                    || w2.eq_ignore_ascii_case("autodetach")
+                    || w2.eq_ignore_ascii_case("auto-detach")
+                    || w2.eq_ignore_ascii_case("autolock")
+                    || w2.eq_ignore_ascii_case("auto-lock")
+                    || w2.eq_ignore_ascii_case("autounlock")
+                    || w2.eq_ignore_ascii_case("auto-unlock")
+                    || w2.eq_ignore_ascii_case("severity")
+                {
+                    if !authorized {
+                        return Ok(self.unauthorized_response());
+                    }
+                    return self.cmd_storm_defense_update(sender_did, w2, r2);
                 }
             }
         }
@@ -639,7 +663,7 @@ impl BotCommandHandler {
              • `pardon and allow <did|@handle>` — Pardon & allow\n\
              • `bounce <target>` / `perm <target>` — Block / perm\n\
              • `allow <target>` / `unallow <target>` / `allowlist`\n\
-             • `storms` / `storm <on|off>` — Dogpile radar & mode\n\
+             • `storms` / `storm <on|off|config>` — Dogpile radar & defenses\n\
              • `lock [post] [policy]` / `unlock [post]` — Reply lock\n\
              • `detach [post] [qt|all]` — Detach quote-posts\n\
              • `status` / `test <text>` — Telemetry & dry-run\n\
@@ -693,17 +717,27 @@ impl BotCommandHandler {
         } else {
             "Disabled (evaluate incoming followers)"
         };
+        let d = rubric.storm_defense;
+        let on_off = |b: bool| if b { "ON" } else { "OFF" };
         format!(
             "📋 Current Moderation Rubric:\n\n\
              Prompt: \"{}\"\n\
              Sensitivity: {} (threshold: {:.2})\n\
              Duration: {}\n\
-             Follower Bypass: {}",
+             Follower Bypass: {}\n\
+             Storm Defenses: Auto-tighten {} • Auto-detach QTs {} • Auto-lock {} ({}, {}, auto-unlock {})\n\
+             (Send `storm config` to customize Storm Mode defenses)",
             rubric.prompt,
             rubric.sensitivity,
             rubric.sensitivity.threshold(),
             rubric.bounce_duration.display_label(),
-            follower_status
+            follower_status,
+            on_off(d.auto_tighten_sensitivity),
+            on_off(d.auto_detach_quotes),
+            on_off(d.auto_lock_replies),
+            d.auto_shield_min_severity,
+            d.auto_lock_policy.display_label(),
+            on_off(d.auto_unlock_on_resolve),
         )
     }
 
@@ -1471,7 +1505,11 @@ impl BotCommandHandler {
                     .unwrap_or_else(|| storm.focal_post_uri.clone())
             };
             let lock_state = if storm.threadgate_applied {
-                "🔒 Replies Locked"
+                if storm.auto_threadgate_applied {
+                    "🔒 Replies Auto-Locked"
+                } else {
+                    "🔒 Replies Locked"
+                }
             } else {
                 "🔓 Replies Open"
             };
@@ -1496,28 +1534,333 @@ impl BotCommandHandler {
              • `lock latest following` (or `nobody` / `followers`)\n\
              • `unlock latest` — Remove threadgate lock\n\
              • `detach latest` (or `detach latest all`) — Detach catalyst QTs\n\
+             • `storm config` — View & customize active Storm Mode defenses\n\
              • `storm off` — Exit Storm Mode",
         );
 
         Ok(out)
     }
 
-    fn cmd_storm_mode(&self, sender_did: &str, enabled: bool) -> Result<String, SkybouncerError> {
+    fn cmd_storm_config(&self, sender_did: &str) -> Result<String, SkybouncerError> {
         let protected_did = match self.authorized_protected(sender_did) {
             Ok(did) => did,
             Err(msg) => return Ok(msg),
         };
-        self.engine.set_storm_mode(&protected_did, enabled);
-        if enabled {
-            Ok("⛈️ **Storm Mode ENABLED.**\n\n\
-                • Individual bounce alerts are now batched into periodic digests.\n\
-                • Evaluation rate-limit headroom has expanded 3x.\n\n\
-                Reply `storms` to inspect active surges or `storm off` to return to normal alerts."
-                .to_string())
+        let rubric = self.engine.rubric_for(&protected_did);
+        let d = rubric.storm_defense;
+        let on_off = |b: bool| if b { "ON" } else { "OFF" };
+        let tightened_hint = if rubric.sensitivity.tightened() == rubric.sensitivity {
+            format!("already {}", rubric.sensitivity)
         } else {
-            Ok("🟢 **Storm Mode DISABLED.**\n\n\
-                Resumed immediate per-bounce DM alerts and standard rate limits."
-                .to_string())
+            format!(
+                "{} -> {}",
+                rubric.sensitivity,
+                rubric.sensitivity.tightened()
+            )
+        };
+        Ok(format!(
+            "⛈️ Storm Mode Active Defenses:\n\n\
+             • Auto-tighten sensitivity: **{}** ({tightened_hint} during storms)\n\
+             • Auto-detach catalyst QTs: **{}** (opt-in)\n\
+             • Auto-lock replies: **{}** (opt-in; never overwrites manual locks)\n\
+             • Min severity for PDS shields: **{}**\n\
+             • Auto-lock reply policy: **{}** (`{}`)\n\
+             • Auto-unlock when storm ends: **{}** (Skybouncer auto-locks only)\n\n\
+             Commands to customize:\n\
+             • `storm tighten <on|off>`\n\
+             • `storm autodetach <on|off>`\n\
+             • `storm autolock <on|off> [following|followers|mentions|nobody]`\n\
+             • `storm autounlock <on|off>`\n\
+             • `storm severity <elevated|high|critical>`",
+            on_off(d.auto_tighten_sensitivity),
+            on_off(d.auto_detach_quotes),
+            on_off(d.auto_lock_replies),
+            d.auto_shield_min_severity.as_str().to_ascii_uppercase(),
+            d.auto_lock_policy.display_label(),
+            d.auto_lock_policy.as_str(),
+            on_off(d.auto_unlock_on_resolve),
+        ))
+    }
+
+    fn parse_on_off(token: &str) -> Option<bool> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "enable" | "enabled" | "yes" | "1" => Some(true),
+            "off" | "false" | "disable" | "disabled" | "no" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn persist_storm_defense(
+        &self,
+        sender_did: &str,
+        protected_did: &str,
+        update: impl FnOnce(&mut crate::dogpile::StormDefensePolicy),
+    ) -> Result<crate::dogpile::StormDefensePolicy, String> {
+        let mut rubric = self.engine.rubric_for(protected_did);
+        update(&mut rubric.storm_defense);
+        let updated_policy = rubric.storm_defense;
+
+        if self.engine.is_enrolled(protected_did) {
+            if let Err(e) = self
+                .engine
+                .tenant_registry()
+                .update_rubric(protected_did, &rubric)
+            {
+                tracing::warn!(error = %e, sender_did, protected_did, "Failed to update storm defense policy in registry");
+                return Err(format!("❌ Failed to save Storm Mode defense setting: {e}"));
+            }
+        } else if self.engine.is_admin(sender_did)
+            || (self.engine.is_single_tenant() && self.engine.is_protected(sender_did))
+        {
+            self.engine.set_rubric(rubric);
+        } else {
+            return Err(
+                "❌ You can only update Storm Mode defenses for your own enrolled account."
+                    .to_string(),
+            );
+        }
+
+        let eng = self.engine.clone();
+        let did = protected_did.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = eng.publish_sovereign_config(&did).await {
+                tracing::warn!(error = %e, did = %did, "Failed to publish sovereign config to PDS");
+            }
+        });
+
+        Ok(updated_policy)
+    }
+
+    fn cmd_storm_defense_update(
+        &self,
+        sender_did: &str,
+        subcmd: &str,
+        raw_args: &str,
+    ) -> Result<String, SkybouncerError> {
+        let protected_did = match self.authorized_protected(sender_did) {
+            Ok(did) => did,
+            Err(msg) => return Ok(msg),
+        };
+        let sub = subcmd.to_ascii_lowercase();
+        let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+
+        match sub.as_str() {
+            "tighten" => {
+                let Some(flag) = tokens.first().and_then(|t| Self::parse_on_off(t)) else {
+                    return Ok("Usage: `storm tighten <on|off>`".to_string());
+                };
+                if tokens.len() > 1 {
+                    return Ok("Usage: `storm tighten <on|off>`".to_string());
+                }
+                match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                    d.auto_tighten_sensitivity = flag;
+                }) {
+                    Ok(_) => Ok(if flag {
+                        "✅ Storm Mode sensitivity auto-tightening **enabled** (+1 notch while Storm Mode is active; reverts automatically when the storm ends).".to_string()
+                    } else {
+                        "✅ Storm Mode sensitivity auto-tightening **disabled** (sensitivity stays fixed during storms).".to_string()
+                    }),
+                    Err(msg) => Ok(msg),
+                }
+            }
+            "autodetach" | "auto-detach" => {
+                let Some(flag) = tokens.first().and_then(|t| Self::parse_on_off(t)) else {
+                    return Ok("Usage: `storm autodetach <on|off>`".to_string());
+                };
+                if tokens.len() > 1 {
+                    return Ok("Usage: `storm autodetach <on|off>`".to_string());
+                }
+                match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                    d.auto_detach_quotes = flag;
+                }) {
+                    Ok(policy) => Ok(if flag {
+                        format!(
+                            "✅ Automatic catalyst quote-post detachment **enabled** for **{}**+ storms.",
+                            policy.auto_shield_min_severity.as_str().to_ascii_uppercase()
+                        )
+                    } else {
+                        "✅ Automatic catalyst quote-post detachment **disabled** (manual `detach` still available).".to_string()
+                    }),
+                    Err(msg) => Ok(msg),
+                }
+            }
+            "autolock" | "auto-lock" => {
+                if tokens.is_empty() {
+                    return Ok(
+                        "Usage: `storm autolock <on|off> [following|followers|mentions|nobody]` or `storm autolock policy <policy>`"
+                            .to_string(),
+                    );
+                }
+                if tokens[0].eq_ignore_ascii_case("policy") {
+                    let Some(policy_tok) = tokens.get(1) else {
+                        return Ok(
+                            "Usage: `storm autolock policy <following|followers|mentions|nobody>`"
+                                .to_string(),
+                        );
+                    };
+                    let parsed = match policy_tok.parse::<ThreadgatePolicy>() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok(
+                                "❌ Invalid lock policy. Choose `following`, `followers`, `mentions`, or `nobody`."
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                        d.auto_lock_policy = parsed;
+                    }) {
+                        Ok(_) => Ok(format!(
+                            "✅ Auto-lock reply policy set to **{}** (`{}`).",
+                            parsed.display_label(),
+                            parsed.as_str()
+                        )),
+                        Err(msg) => Ok(msg),
+                    }
+                } else if let Some(flag) = Self::parse_on_off(tokens[0]) {
+                    let parsed_policy = if let Some(tok) = tokens.get(1) {
+                        match tok.parse::<ThreadgatePolicy>() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                return Ok(
+                                    "❌ Invalid lock policy. Choose `following`, `followers`, `mentions`, or `nobody`."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                        d.auto_lock_replies = flag;
+                        if let Some(p) = parsed_policy {
+                            d.auto_lock_policy = p;
+                        }
+                    }) {
+                        Ok(policy) => Ok(if flag {
+                            let unlock_txt = if policy.auto_unlock_on_resolve {
+                                "auto-unlocks when storm ends"
+                            } else {
+                                "manual unlock required"
+                            };
+                            format!(
+                                "✅ Automatic reply locking **enabled** for **{}**+ storms (**{}**, {unlock_txt}; never overwrites existing manual locks).",
+                                policy.auto_shield_min_severity.as_str().to_ascii_uppercase(),
+                                policy.auto_lock_policy.display_label(),
+                            )
+                        } else {
+                            "✅ Automatic reply locking **disabled** (manual `lock` still available).".to_string()
+                        }),
+                        Err(msg) => Ok(msg),
+                    }
+                } else if let Ok(parsed) = tokens[0].parse::<ThreadgatePolicy>() {
+                    match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                        d.auto_lock_policy = parsed;
+                    }) {
+                        Ok(_) => Ok(format!(
+                            "✅ Auto-lock reply policy set to **{}** (`{}`).",
+                            parsed.display_label(),
+                            parsed.as_str()
+                        )),
+                        Err(msg) => Ok(msg),
+                    }
+                } else {
+                    Ok(
+                        "Usage: `storm autolock <on|off> [following|followers|mentions|nobody]`"
+                            .to_string(),
+                    )
+                }
+            }
+            "autounlock" | "auto-unlock" => {
+                let Some(flag) = tokens.first().and_then(|t| Self::parse_on_off(t)) else {
+                    return Ok("Usage: `storm autounlock <on|off>`".to_string());
+                };
+                if tokens.len() > 1 {
+                    return Ok("Usage: `storm autounlock <on|off>`".to_string());
+                }
+                match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                    d.auto_unlock_on_resolve = flag;
+                }) {
+                    Ok(_) => Ok(if flag {
+                        "✅ Automatic thread unlock **enabled**: unmodified Skybouncer auto-locks will reopen when a storm ends (manual locks are never touched).".to_string()
+                    } else {
+                        "✅ Automatic thread unlock **disabled**: auto-locked threads will stay locked until you run `unlock`.".to_string()
+                    }),
+                    Err(msg) => Ok(msg),
+                }
+            }
+            "severity" => {
+                let Some(tok) = tokens.first() else {
+                    return Ok("Usage: `storm severity <elevated|high|critical>`".to_string());
+                };
+                if tokens.len() > 1 {
+                    return Ok("Usage: `storm severity <elevated|high|critical>`".to_string());
+                }
+                let parsed = match tok.parse::<crate::dogpile::StormSeverity>() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return Ok(
+                            "❌ Invalid severity. Choose `elevated`, `high`, or `critical`."
+                                .to_string(),
+                        );
+                    }
+                };
+                match self.persist_storm_defense(sender_did, &protected_did, |d| {
+                    d.auto_shield_min_severity = parsed;
+                }) {
+                    Ok(_) => Ok(format!(
+                        "✅ Minimum severity for opt-in auto-detach / auto-lock shields set to **{}**.",
+                        parsed.as_str().to_ascii_uppercase()
+                    )),
+                    Err(msg) => Ok(msg),
+                }
+            }
+            _ => self.cmd_storm_config(sender_did),
+        }
+    }
+
+    async fn cmd_storm_mode(
+        &self,
+        sender_did: &str,
+        enabled: bool,
+    ) -> Result<String, SkybouncerError> {
+        let protected_did = match self.authorized_protected(sender_did) {
+            Ok(did) => did,
+            Err(msg) => return Ok(msg),
+        };
+        let unlocked = self
+            .engine
+            .set_storm_mode_async(&protected_did, enabled)
+            .await;
+        if enabled {
+            let rubric = self.engine.rubric_for(&protected_did);
+            let tighten_line = if rubric.storm_defense.auto_tighten_sensitivity
+                && rubric.sensitivity.tightened() != rubric.sensitivity
+            {
+                format!(
+                    "\n• Sensitivity temporarily tightened ({} -> {}).",
+                    rubric.sensitivity,
+                    rubric.sensitivity.tightened()
+                )
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "⛈️ **Storm Mode ENABLED.**\n\n\
+                 • Individual bounce alerts are now batched into periodic digests.\n\
+                 • Evaluation rate-limit headroom has expanded 3x.{tighten_line}\n\n\
+                 Reply `storms` to inspect active surges, `storm config` for auto-defenses, or `storm off` to return to normal alerts."
+            ))
+        } else {
+            let unlock_line = if unlocked > 0 {
+                format!("\n• Automatically unlocked {unlocked} Skybouncer-applied reply lock(s).")
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "🟢 **Storm Mode DISABLED.**\n\n\
+                 Resumed immediate per-bounce DM alerts, normal sensitivity, and standard rate limits.{unlock_line}"
+            ))
         }
     }
 

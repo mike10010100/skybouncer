@@ -261,12 +261,34 @@ pub fn format_storm_alert(notification: &StormNotification) -> String {
         )
     };
 
+    let auto_actions_section = if notification.auto_actions.is_empty() {
+        String::new()
+    } else {
+        let bullets = notification
+            .auto_actions
+            .iter()
+            .map(|a| format!("• {a}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n\n🛡️ Auto-Defenses Engaged:\n{bullets}")
+    };
+
+    let medium_velocity_suffix = if m.unique_oon_authors_medium > m.unique_oon_authors_short {
+        let med_pct = (m.out_of_network_ratio_medium * 100.0).clamp(0.0, 100.0);
+        format!(
+            " | 30m: {} OON / {} ({med_pct:.0}%)",
+            m.unique_oon_authors_medium, m.unique_authors_medium
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         "{header}\n\n\
          {post_section}\n\
-         Velocity: {} out-of-network authors / {} total ({oon_pct:.0}% OON)\n\
+         Velocity: {} out-of-network authors / {} total ({oon_pct:.0}% OON){medium_velocity_suffix}\n\
          Signals: direct_ratio={:.2}, dunk_ratio={:.1}x, power={:.1}x, burst_z={:.1}, score={score_pct:.0}%{defensive_line}\
-         {catalyst_section}{stance_section}\n\n\
+         {catalyst_section}{stance_section}{auto_actions_section}\n\n\
          ⚡ Storm Mode is active: individual bounce DMs are batched into periodic digests and evaluation headroom is 3x.\n\n\
          {shield_hints}",
         m.unique_oon_authors_short,
@@ -952,12 +974,15 @@ mod tests {
             )),
             bounces_during_storm: 4,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         };
 
         let notif = StormNotification {
             storm: storm.clone(),
             is_escalation: false,
+            auto_actions: vec![],
         };
         let text = format_storm_alert(&notif);
         assert!(text.contains("Dogpile Alert [HIGH]"));
@@ -974,9 +999,12 @@ mod tests {
         let esc_text = format_storm_alert(&StormNotification {
             storm,
             is_escalation: true,
+            auto_actions: vec!["Sensitivity tightened (medium -> high)".to_string()],
         });
         assert!(esc_text.contains("Storm Escalation [CRITICAL]"));
         assert!(esc_text.contains("lock <post_url|rkey> following"));
+        assert!(esc_text.contains("Auto-Defenses Engaged"));
+        assert!(esc_text.contains("Sensitivity tightened (medium -> high)"));
 
         let digest_active = format_storm_digest(&StormDigestNotification {
             target_did: "did:plc:alice".to_string(),
@@ -1024,9 +1052,12 @@ mod tests {
                 stance: None,
                 bounces_during_storm: 0,
                 threadgate_applied: false,
+                auto_threadgate_applied: false,
+                auto_threadgate_cid: None,
                 postgate_detaches_applied: 0,
             },
             is_escalation: false,
+            auto_actions: vec![],
         });
         assert!(!minimal_alert.contains("Catalyst QT"));
         assert!(!minimal_alert.contains("Stance Check"));
@@ -1086,9 +1117,12 @@ mod tests {
                 stance: None,
                 bounces_during_storm: 0,
                 threadgate_applied: false,
+                auto_threadgate_applied: false,
+                auto_threadgate_cid: None,
                 postgate_detaches_applied: 0,
             },
             is_escalation: false,
+            auto_actions: vec![],
         });
         drop(storm_tx);
 
@@ -1139,9 +1173,12 @@ mod tests {
                     stance: None,
                     bounces_during_storm: 0,
                     threadgate_applied: false,
+                    auto_threadgate_applied: false,
+                    auto_threadgate_cid: None,
                     postgate_detaches_applied: 0,
                 },
                 is_escalation: false,
+                auto_actions: vec![],
             });
         }
         let c_a2_clone = c_a2.clone();

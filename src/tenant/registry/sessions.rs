@@ -195,15 +195,25 @@ impl TenantRegistry {
             None => None,
         };
 
-        let (rubric_prompt, sensitivity, bounce_duration, bypass_followers) = match tenant.rubric {
-            Some(ref r) => (
-                Some(r.prompt.clone()),
-                Some(r.sensitivity.to_string()),
-                Some(r.bounce_duration.to_db_string()),
-                Some(i64::from(r.bypass_incoming_followers)),
-            ),
-            None => (None, None, None, None),
-        };
+        let (rubric_prompt, sensitivity, bounce_duration, bypass_followers, storm_defense_json) =
+            match tenant.rubric {
+                Some(ref r) => {
+                    let defense_json =
+                        Some(serde_json::to_string(&r.storm_defense).map_err(|e| {
+                            SkybouncerError::Config(format!(
+                                "Failed to serialize storm defense policy: {e}"
+                            ))
+                        })?);
+                    (
+                        Some(r.prompt.clone()),
+                        Some(r.sensitivity.to_string()),
+                        Some(r.bounce_duration.to_db_string()),
+                        Some(i64::from(r.bypass_incoming_followers)),
+                        defense_json,
+                    )
+                }
+                None => (None, None, None, None, None),
+            };
 
         let is_active_int: i64 = if tenant.is_active { 1 } else { 0 };
         let created_at_i64 = us_to_i64(tenant.created_at);
@@ -220,8 +230,8 @@ impl TenantRegistry {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare_cached(
                 "INSERT INTO tenants (
-                    did, handle, session_json, rubric_prompt, sensitivity, bounce_duration, bypass_followers, is_active, created_at, updated_at, handle_updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    did, handle, session_json, rubric_prompt, sensitivity, bounce_duration, bypass_followers, storm_defense_json, is_active, created_at, updated_at, handle_updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(did) DO UPDATE SET
                      handle = COALESCE(excluded.handle, tenants.handle),
                      session_json = COALESCE(excluded.session_json, tenants.session_json),
@@ -229,6 +239,7 @@ impl TenantRegistry {
                      sensitivity = COALESCE(excluded.sensitivity, tenants.sensitivity),
                      bounce_duration = COALESCE(excluded.bounce_duration, tenants.bounce_duration),
                      bypass_followers = COALESCE(excluded.bypass_followers, tenants.bypass_followers),
+                     storm_defense_json = COALESCE(excluded.storm_defense_json, tenants.storm_defense_json),
                      is_active = excluded.is_active,
                      updated_at = excluded.updated_at,
                      handle_updated_at = COALESCE(excluded.handle_updated_at, tenants.handle_updated_at),
@@ -245,6 +256,7 @@ impl TenantRegistry {
                 sensitivity,
                 bounce_duration,
                 bypass_followers,
+                storm_defense_json,
                 is_active_int,
                 created_at_i64,
                 updated_at_i64,
@@ -330,7 +342,7 @@ impl TenantRegistry {
                 "SELECT did, handle,
                         (session_json IS NOT NULL AND TRIM(session_json) != '') AS has_session,
                         reauth_required, rubric_prompt, sensitivity, bounce_duration,
-                        bypass_followers, is_active, created_at, updated_at
+                        bypass_followers, is_active, created_at, updated_at, storm_defense_json
                  FROM tenants WHERE did = ?1;",
                 params![did],
                 Self::map_tenant_meta_row,
@@ -367,10 +379,16 @@ impl TenantRegistry {
         sensitivity_str: Option<String>,
         bounce_duration_str: Option<String>,
         bypass_followers_int: Option<i64>,
+        storm_defense_json: Option<String>,
     ) -> Option<RuleRubric> {
         let bounce_duration =
             crate::classifier::bounce_duration_from_db(bounce_duration_str.as_deref());
         let bypass_incoming_followers = bypass_followers_int.is_none_or(|v| v != 0);
+        let storm_defense = storm_defense_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<crate::dogpile::StormDefensePolicy>(s).ok())
+            .unwrap_or_default();
 
         match (rubric_prompt, sensitivity_str) {
             (Some(prompt), Some(sens_str)) => {
@@ -380,6 +398,7 @@ impl TenantRegistry {
                     sensitivity: sens,
                     bounce_duration,
                     bypass_incoming_followers,
+                    storm_defense,
                 })
             }
             (Some(prompt), None) => Some(
@@ -387,6 +406,7 @@ impl TenantRegistry {
                     .map(|mut r| {
                         r.bounce_duration = bounce_duration;
                         r.bypass_incoming_followers = bypass_incoming_followers;
+                        r.storm_defense = storm_defense;
                         r
                     })
                     .unwrap_or(RuleRubric {
@@ -394,6 +414,7 @@ impl TenantRegistry {
                         sensitivity: crate::classifier::Sensitivity::Medium,
                         bounce_duration,
                         bypass_incoming_followers,
+                        storm_defense,
                     }),
             ),
             _ => None,
@@ -409,7 +430,7 @@ impl TenantRegistry {
         let res = {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare_cached(
-                "SELECT did, handle, session_json, rubric_prompt, sensitivity, bounce_duration, bypass_followers, is_active, created_at, updated_at
+                "SELECT did, handle, session_json, rubric_prompt, sensitivity, bounce_duration, bypass_followers, storm_defense_json, is_active, created_at, updated_at
                  FROM tenants WHERE did = ?1;",
             )?;
 
@@ -421,9 +442,10 @@ impl TenantRegistry {
                 let sensitivity_str: Option<String> = row.get(4)?;
                 let bounce_duration_str: Option<String> = row.get(5)?;
                 let bypass_followers_int: Option<i64> = row.get(6)?;
-                let is_active_int: i64 = row.get(7)?;
-                let created_at_i64: i64 = row.get(8)?;
-                let updated_at_i64: i64 = row.get(9)?;
+                let storm_defense_json: Option<String> = row.get(7)?;
+                let is_active_int: i64 = row.get(8)?;
+                let created_at_i64: i64 = row.get(9)?;
+                let updated_at_i64: i64 = row.get(10)?;
 
                 Ok((
                     did,
@@ -433,6 +455,7 @@ impl TenantRegistry {
                     sensitivity_str,
                     bounce_duration_str,
                     bypass_followers_int,
+                    storm_defense_json,
                     is_active_int,
                     created_at_i64,
                     updated_at_i64,
@@ -450,6 +473,7 @@ impl TenantRegistry {
                 sensitivity_str,
                 bounce_duration_str,
                 bypass_followers_int,
+                storm_defense_json,
                 is_active_int,
                 created_at_i64,
                 updated_at_i64,
@@ -479,6 +503,7 @@ impl TenantRegistry {
                     sensitivity_str,
                     bounce_duration_str,
                     bypass_followers_int,
+                    storm_defense_json,
                 );
 
                 let created_at = i64_to_us(created_at_i64);

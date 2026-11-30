@@ -148,6 +148,7 @@ pub async fn get_rules(
         threshold: rubric.sensitivity.threshold(),
         bounce_duration: rubric.bounce_duration,
         bypass_incoming_followers: rubric.bypass_incoming_followers,
+        storm_defense: rubric.storm_defense,
     }))
 }
 
@@ -190,6 +191,10 @@ pub async fn update_rules(
 
     if let Some(bypass) = payload.bypass_incoming_followers {
         rubric.bypass_incoming_followers = bypass;
+    }
+
+    if let Some(defense) = payload.storm_defense {
+        rubric.storm_defense = defense;
     }
 
     if rubric.prompt.chars().count() > crate::classifier::MAX_RUBRIC_PROMPT_CHARS {
@@ -247,5 +252,6 @@ pub async fn update_rules(
         threshold: rubric.sensitivity.threshold(),
         bounce_duration: rubric.bounce_duration,
         bypass_incoming_followers: rubric.bypass_incoming_followers,
+        storm_defense: rubric.storm_defense,
     }))
 }

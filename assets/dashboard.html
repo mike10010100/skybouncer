@@ -444,6 +444,7 @@
           <div class="dm-cmd-list">
             <code class="mono-pill">recent</code>
             <code class="mono-pill">storms</code>
+            <code class="mono-pill">storm config</code>
             <code class="mono-pill">lock latest</code>
             <code class="mono-pill">detach latest</code>
             <code class="mono-pill">pardon @handle</code>
@@ -518,12 +519,72 @@
               </div>
 
               <div class="bypass-toggle-box">
-                <input type="checkbox" id="bypass-followers-toggle" class="bypass-toggle-input" checked>
+                <input type="checkbox" id="bypass-followers-toggle" name="bypass_incoming_followers" class="bypass-toggle-input" checked>
                 <label for="bypass-followers-toggle" class="bypass-toggle-label">
                   Trust accounts that follow me
                   <span class="bypass-toggle-sub">Incoming followers bypass AI checks alongside accounts you follow.</span>
                 </label>
               </div>
+
+              <fieldset class="storm-defense-fieldset" id="storm-defense-fieldset">
+                <legend class="storm-defense-legend">Storm Mode Active Defenses</legend>
+                <p class="storm-defense-desc">Configure automatic protections while a confirmed dogpile storm is active. PDS shields are opt-in and never overwrite existing manual locks.</p>
+
+                <div class="storm-toggle-list">
+                  <div class="storm-toggle-row">
+                    <input type="checkbox" id="storm-auto-tighten-toggle" name="auto_tighten_sensitivity" class="bypass-toggle-input" checked>
+                    <label for="storm-auto-tighten-toggle" class="bypass-toggle-label">
+                      Auto-tighten strictness during storms
+                      <span class="bypass-toggle-sub">Raises strictness by +1 notch (Lenient &rarr; Balanced, Balanced &rarr; Strict) while Storm Mode is active, then reverts automatically.</span>
+                    </label>
+                  </div>
+
+                  <div class="storm-toggle-row">
+                    <input type="checkbox" id="storm-auto-detach-toggle" name="auto_detach_quotes" class="bypass-toggle-input">
+                    <label for="storm-auto-detach-toggle" class="bypass-toggle-label">
+                      Auto-detach catalyst quote-posts (opt-in)
+                      <span class="bypass-toggle-sub">Automatically detaches amplifying dunk quote-posts on your PDS when a storm hits the severity threshold below.</span>
+                    </label>
+                  </div>
+
+                  <div class="storm-toggle-row">
+                    <input type="checkbox" id="storm-auto-lock-toggle" name="auto_lock_replies" class="bypass-toggle-input">
+                    <label for="storm-auto-lock-toggle" class="bypass-toggle-label">
+                      Auto-lock replies on dogpiled posts (opt-in)
+                      <span class="bypass-toggle-sub">Applies a Bluesky reply threadgate when a storm hits the severity threshold below. Skips posts that already have a manual lock.</span>
+                    </label>
+                  </div>
+
+                  <div class="storm-toggle-row">
+                    <input type="checkbox" id="storm-auto-unlock-toggle" name="auto_unlock_on_resolve" class="bypass-toggle-input" checked>
+                    <label for="storm-auto-unlock-toggle" class="bypass-toggle-label">
+                      Auto-unlock replies when the storm subsides
+                      <span class="bypass-toggle-sub">Automatically reopens replies once Storm Mode ends, strictly limited to unmodified locks applied by Skybouncer.</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="storm-defense-selects">
+                  <div class="storm-select-field">
+                    <label for="storm-min-severity-select" class="field-label storm-select-label">Minimum Severity for Auto-Shields</label>
+                    <select id="storm-min-severity-select" name="auto_shield_min_severity" class="form-input storm-select-input">
+                      <option value="critical" selected>Critical Only (Default)</option>
+                      <option value="high">High &amp; Critical</option>
+                      <option value="elevated">Elevated &amp; Above</option>
+                    </select>
+                  </div>
+
+                  <div class="storm-select-field">
+                    <label for="storm-lock-policy-select" class="field-label storm-select-label">Auto-Lock Reply Policy</label>
+                    <select id="storm-lock-policy-select" name="auto_lock_policy" class="form-input storm-select-input">
+                      <option value="following_only" selected>People You Follow (Default)</option>
+                      <option value="following_and_followers">Followers &amp; People You Follow</option>
+                      <option value="mentions_only">Mentioned Accounts Only</option>
+                      <option value="nobody">Nobody (Lock All Replies)</option>
+                    </select>
+                  </div>
+                </div>
+              </fieldset>
 
               <div class="rules-save-row">
                 <button class="btn" type="button" id="save-rules-btn">

@@ -418,6 +418,159 @@ pub async fn apply_threadgate(
     ))
 }
 
+/// Outcome of attempting to safely auto-unlock a Skybouncer-applied threadgate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUnlockOutcome {
+    /// The unmodified Skybouncer auto-threadgate was deleted from the user's PDS.
+    Unlocked,
+    /// No threadgate record existed on the PDS (e.g., the user already unlocked it).
+    AlreadyAbsent,
+    /// A threadgate exists on the PDS whose CID differs from the record Skybouncer wrote
+    /// (the user manually modified it on Bluesky), so it was left untouched.
+    PreservedUserModified,
+}
+
+/// Applies a new `app.bsky.feed.threadgate` record on the protected user's PDS **only if**
+/// no threadgate currently exists for that post.
+///
+/// Never overwrites an existing manual user threadgate. Returns `Ok(Some((uri, cid)))` when
+/// Skybouncer created a fresh threadgate, or `Ok(None)` when a threadgate already exists.
+///
+/// # Errors
+/// Returns [`SkybouncerError::Config`] if ownership validation fails or [`SkybouncerError::Repo`]
+/// if PDS reads/writes fail.
+pub async fn apply_threadgate_if_absent(
+    pds_client: &PdsRepoClient,
+    protected_did: &str,
+    post_uri_or_rkey: &str,
+    policy: ThreadgatePolicy,
+    dry_run: bool,
+) -> Result<Option<(String, String)>, SkybouncerError> {
+    let (canonical_post_uri, rkey) = parse_owned_post_uri(protected_did, post_uri_or_rkey)?;
+    if dry_run {
+        let simulated_uri = format!("at://{protected_did}/{THREADGATE_COLLECTION}/{rkey}");
+        let simulated_cid = format!("bafy-dry-run-{rkey}");
+        info!(
+            protected_did = %protected_did,
+            post_uri = %canonical_post_uri,
+            policy = %policy,
+            threadgate_uri = %simulated_uri,
+            "🛡️ [SHADOW MODE] Simulated Storm Mode auto-threadgate on sovereign PDS"
+        );
+        return Ok(Some((simulated_uri, simulated_cid)));
+    }
+
+    match pds_client
+        .get_record(protected_did, THREADGATE_COLLECTION, &rkey)
+        .await
+    {
+        Ok(_) => {
+            info!(
+                protected_did = %protected_did,
+                post_uri = %canonical_post_uri,
+                "Existing manual threadgate detected on PDS; skipping Storm Mode auto-lock"
+            );
+            return Ok(None);
+        }
+        Err(e) if crate::util::is_pds_record_not_found(&e.to_string()) => {}
+        Err(e) => {
+            return Err(SkybouncerError::Repo(format!(
+                "Failed to inspect existing threadgate on PDS: {e}"
+            )));
+        }
+    }
+
+    let record = ThreadgateRecord::new(&canonical_post_uri, policy);
+    let res = pds_client
+        .put_record_with_swap(THREADGATE_COLLECTION, &rkey, &record, true, None)
+        .await
+        .map_err(|e| {
+            SkybouncerError::Repo(format!("Failed to write auto-threadgate on PDS: {e}"))
+        })?;
+
+    info!(
+        protected_did = %protected_did,
+        post_uri = %canonical_post_uri,
+        policy = %policy,
+        threadgate_uri = %res.uri,
+        threadgate_cid = %res.cid,
+        "Applied Storm Mode auto-threadgate on sovereign PDS"
+    );
+    Ok(Some((res.uri, res.cid)))
+}
+
+/// Safely removes a Skybouncer-applied `app.bsky.feed.threadgate` record **only if** its
+/// current PDS record CID still matches `expected_cid`.
+///
+/// If the user edited the threadgate on Bluesky (changing its CID) or if `expected_cid` is
+/// missing/empty, the threadgate is preserved untouched.
+///
+/// # Errors
+/// Returns [`SkybouncerError::Config`] if ownership validation fails or [`SkybouncerError::Repo`]
+/// if PDS reads/deletes fail.
+pub async fn remove_threadgate_if_cid_matches(
+    pds_client: &PdsRepoClient,
+    protected_did: &str,
+    post_uri_or_rkey: &str,
+    expected_cid: Option<&str>,
+    dry_run: bool,
+) -> Result<AutoUnlockOutcome, SkybouncerError> {
+    let (canonical_post_uri, rkey) = parse_owned_post_uri(protected_did, post_uri_or_rkey)?;
+    let Some(expected) = expected_cid.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(AutoUnlockOutcome::PreservedUserModified);
+    };
+
+    if dry_run {
+        info!(
+            protected_did = %protected_did,
+            post_uri = %canonical_post_uri,
+            expected_cid = %expected,
+            "🛡️ [SHADOW MODE] Simulated CID-verified Storm Mode auto-unlock on sovereign PDS"
+        );
+        return Ok(AutoUnlockOutcome::Unlocked);
+    }
+
+    let view = match pds_client
+        .get_record(protected_did, THREADGATE_COLLECTION, &rkey)
+        .await
+    {
+        Ok(view) => view,
+        Err(e) if crate::util::is_pds_record_not_found(&e.to_string()) => {
+            return Ok(AutoUnlockOutcome::AlreadyAbsent);
+        }
+        Err(e) => {
+            return Err(SkybouncerError::Repo(format!(
+                "Failed to verify threadgate CID before auto-unlock: {e}"
+            )));
+        }
+    };
+
+    if view.cid.trim() != expected {
+        info!(
+            protected_did = %protected_did,
+            post_uri = %canonical_post_uri,
+            expected_cid = %expected,
+            actual_cid = %view.cid,
+            "Threadgate CID changed on PDS (user-modified); preserving lock on storm resolve"
+        );
+        return Ok(AutoUnlockOutcome::PreservedUserModified);
+    }
+
+    pds_client
+        .delete_record(THREADGATE_COLLECTION, &rkey)
+        .await
+        .map_err(|e| {
+            SkybouncerError::Repo(format!("Failed to auto-unlock threadgate on PDS: {e}"))
+        })?;
+
+    info!(
+        protected_did = %protected_did,
+        post_uri = %canonical_post_uri,
+        "Auto-unlocked unmodified Skybouncer threadgate after storm resolved"
+    );
+    Ok(AutoUnlockOutcome::Unlocked)
+}
+
 /// Removes an `app.bsky.feed.threadgate` record from the protected user's PDS, reopening replies.
 ///
 /// # Errors
@@ -1140,6 +1293,193 @@ mod tests {
             "3failcas",
             &["at://did:plc:q1/app.bsky.feed.post/1".to_string()],
             true,
+            false
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn auto_threadgate_if_absent_and_cid_verified_auto_unlock() {
+        let pds = MockServer::start().await;
+        let client = PdsRepoClient::from_credentials(pds.uri(), "did:plc:alice", "tok")
+            .unwrap()
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+
+        // 1. Dry-run paths
+        let dry_lock = apply_threadgate_if_absent(
+            &client,
+            "did:plc:alice",
+            "3kdry",
+            ThreadgatePolicy::FollowingOnly,
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("dry run returns simulated uri+cid");
+        assert!(dry_lock.0.ends_with("/app.bsky.feed.threadgate/3kdry"));
+        assert!(!dry_lock.1.is_empty());
+
+        assert_eq!(
+            remove_threadgate_if_cid_matches(
+                &client,
+                "did:plc:alice",
+                "3kdry",
+                Some(&dry_lock.1),
+                true
+            )
+            .await
+            .unwrap(),
+            AutoUnlockOutcome::Unlocked
+        );
+        // Empty/missing CID fails closed (PreservedUserModified) even in dry-run
+        assert_eq!(
+            remove_threadgate_if_cid_matches(&client, "did:plc:alice", "3kdry", None, true)
+                .await
+                .unwrap(),
+            AutoUnlockOutcome::PreservedUserModified
+        );
+        assert_eq!(
+            remove_threadgate_if_cid_matches(&client, "did:plc:alice", "3kdry", Some("   "), false)
+                .await
+                .unwrap(),
+            AutoUnlockOutcome::PreservedUserModified
+        );
+
+        // 2. Existing manual threadgate is NOT overwritten by apply_threadgate_if_absent
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uri": "at://did:plc:alice/app.bsky.feed.threadgate/3kmanual",
+                "cid": "bafy-manual-cid",
+                "value": {
+                    "$type": "app.bsky.feed.threadgate",
+                    "post": "at://did:plc:alice/app.bsky.feed.post/3kmanual",
+                    "allow": [],
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }
+            })))
+            .mount(&pds)
+            .await;
+
+        let skipped = apply_threadgate_if_absent(
+            &client,
+            "did:plc:alice",
+            "3kmanual",
+            ThreadgatePolicy::FollowingOnly,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            skipped.is_none(),
+            "existing manual threadgate must not be overwritten"
+        );
+
+        // Mismatched CID during auto-unlock preserves the user-modified threadgate
+        assert_eq!(
+            remove_threadgate_if_cid_matches(
+                &client,
+                "did:plc:alice",
+                "3kmanual",
+                Some("bafy-original-auto-cid"),
+                false
+            )
+            .await
+            .unwrap(),
+            AutoUnlockOutcome::PreservedUserModified
+        );
+
+        // Matching CID deletes the threadgate
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.repo.deleteRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        assert_eq!(
+            remove_threadgate_if_cid_matches(
+                &client,
+                "did:plc:alice",
+                "3kmanual",
+                Some("bafy-manual-cid"),
+                false
+            )
+            .await
+            .unwrap(),
+            AutoUnlockOutcome::Unlocked
+        );
+
+        // 3. Absent threadgate: apply_threadgate_if_absent creates it, and unlock returns AlreadyAbsent when missing
+        let pds2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "RecordNotFound",
+                "message": "Record does not exist"
+            })))
+            .mount(&pds2)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.repo.putRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uri": "at://did:plc:alice/app.bsky.feed.threadgate/3knew",
+                "cid": "bafy-new-auto-cid"
+            })))
+            .expect(1)
+            .mount(&pds2)
+            .await;
+        let client2 = PdsRepoClient::from_credentials(pds2.uri(), "did:plc:alice", "tok")
+            .unwrap()
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+        let created = apply_threadgate_if_absent(
+            &client2,
+            "did:plc:alice",
+            "3knew",
+            ThreadgatePolicy::FollowingOnly,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("creates new threadgate when absent");
+        assert_eq!(created.1, "bafy-new-auto-cid");
+        assert_eq!(
+            remove_threadgate_if_cid_matches(
+                &client2,
+                "did:plc:alice",
+                "3knew",
+                Some("bafy-new-auto-cid"),
+                false
+            )
+            .await
+            .unwrap(),
+            AutoUnlockOutcome::AlreadyAbsent
+        );
+
+        // 4. Transport/500 error propagates cleanly
+        let pds_err = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("pds down"))
+            .mount(&pds_err)
+            .await;
+        let client_err = PdsRepoClient::from_credentials(pds_err.uri(), "did:plc:alice", "tok")
+            .unwrap()
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+        assert!(apply_threadgate_if_absent(
+            &client_err,
+            "did:plc:alice",
+            "3kerr",
+            ThreadgatePolicy::Nobody,
+            false
+        )
+        .await
+        .is_err());
+        assert!(remove_threadgate_if_cid_matches(
+            &client_err,
+            "did:plc:alice",
+            "3kerr",
+            Some("bafy-cid"),
             false
         )
         .await

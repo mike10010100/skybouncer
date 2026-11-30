@@ -1,6 +1,6 @@
 use super::*;
 
-const TENANT_SCHEMA_VERSION: u16 = 1;
+const TENANT_SCHEMA_VERSION: u16 = 2;
 
 struct ImmediateTxGuard<'a> {
     conn: &'a Connection,
@@ -222,6 +222,7 @@ impl TenantRegistry {
                 sensitivity TEXT,
                 bounce_duration TEXT,
                 bypass_followers INTEGER,
+                storm_defense_json TEXT,
                 is_active INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -280,6 +281,10 @@ impl TenantRegistry {
             (
                 "reauth_notify_count",
                 "ALTER TABLE tenants ADD COLUMN reauth_notify_count INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "storm_defense_json",
+                "ALTER TABLE tenants ADD COLUMN storm_defense_json TEXT;",
             ),
         ];
         for &(col, sql) in alter_migrations {

@@ -453,6 +453,83 @@ async function fetchStatus() {
 let activeBounceDuration = "permanent";
 let savedRubricState = null;
 
+function defaultStormDefensePolicy() {
+  return {
+    auto_tighten_sensitivity: true,
+    auto_detach_quotes: false,
+    auto_lock_replies: false,
+    auto_shield_min_severity: "critical",
+    auto_lock_policy: "following_only",
+    auto_unlock_on_resolve: true
+  };
+}
+
+function normalizeStormDefensePolicy(raw) {
+  const def = defaultStormDefensePolicy();
+  if (!raw || typeof raw !== "object") return def;
+  const sev = ["elevated", "high", "critical"].includes(raw.auto_shield_min_severity)
+    ? raw.auto_shield_min_severity
+    : def.auto_shield_min_severity;
+  const pol = ["following_only", "following_and_followers", "mentions_only", "nobody"].includes(raw.auto_lock_policy)
+    ? raw.auto_lock_policy
+    : def.auto_lock_policy;
+  return {
+    auto_tighten_sensitivity: raw.auto_tighten_sensitivity !== false,
+    auto_detach_quotes: raw.auto_detach_quotes === true,
+    auto_lock_replies: raw.auto_lock_replies === true,
+    auto_shield_min_severity: sev,
+    auto_lock_policy: pol,
+    auto_unlock_on_resolve: raw.auto_unlock_on_resolve !== false
+  };
+}
+
+function readStormDefenseFormState() {
+  const tightenEl = document.getElementById("storm-auto-tighten-toggle");
+  const detachEl = document.getElementById("storm-auto-detach-toggle");
+  const lockEl = document.getElementById("storm-auto-lock-toggle");
+  const unlockEl = document.getElementById("storm-auto-unlock-toggle");
+  const sevEl = document.getElementById("storm-min-severity-select");
+  const polEl = document.getElementById("storm-lock-policy-select");
+  return normalizeStormDefensePolicy({
+    auto_tighten_sensitivity: tightenEl ? tightenEl.checked : true,
+    auto_detach_quotes: detachEl ? detachEl.checked : false,
+    auto_lock_replies: lockEl ? lockEl.checked : false,
+    auto_shield_min_severity: sevEl ? sevEl.value : "critical",
+    auto_lock_policy: polEl ? polEl.value : "following_only",
+    auto_unlock_on_resolve: unlockEl ? unlockEl.checked : true
+  });
+}
+
+function applyStormDefenseFormState(policy) {
+  const norm = normalizeStormDefensePolicy(policy);
+  const tightenEl = document.getElementById("storm-auto-tighten-toggle");
+  const detachEl = document.getElementById("storm-auto-detach-toggle");
+  const lockEl = document.getElementById("storm-auto-lock-toggle");
+  const unlockEl = document.getElementById("storm-auto-unlock-toggle");
+  const sevEl = document.getElementById("storm-min-severity-select");
+  const polEl = document.getElementById("storm-lock-policy-select");
+  if (tightenEl) tightenEl.checked = norm.auto_tighten_sensitivity;
+  if (detachEl) detachEl.checked = norm.auto_detach_quotes;
+  if (lockEl) lockEl.checked = norm.auto_lock_replies;
+  if (unlockEl) unlockEl.checked = norm.auto_unlock_on_resolve;
+  if (sevEl) sevEl.value = norm.auto_shield_min_severity;
+  if (polEl) polEl.value = norm.auto_lock_policy;
+  return norm;
+}
+
+function stormDefenseEqual(a, b) {
+  const na = normalizeStormDefensePolicy(a);
+  const nb = normalizeStormDefensePolicy(b);
+  return (
+    na.auto_tighten_sensitivity === nb.auto_tighten_sensitivity &&
+    na.auto_detach_quotes === nb.auto_detach_quotes &&
+    na.auto_lock_replies === nb.auto_lock_replies &&
+    na.auto_shield_min_severity === nb.auto_shield_min_severity &&
+    na.auto_lock_policy === nb.auto_lock_policy &&
+    na.auto_unlock_on_resolve === nb.auto_unlock_on_resolve
+  );
+}
+
 function updateSummaryBypassLabel(bypassFollowers) {
   const el = document.getElementById("summary-bypass-val");
   if (el) {
@@ -493,11 +570,13 @@ function markRulesDirty() {
   }
   const promptEl = document.getElementById("rules-prompt");
   const currentPrompt = promptEl ? promptEl.value : "";
+  const currentStormDefense = readStormDefenseFormState();
   const isDirty =
     currentPrompt !== savedRubricState.prompt ||
     activeSensitivity !== savedRubricState.sensitivity ||
     activeBounceDuration !== savedRubricState.bounce_duration ||
-    currentBypass !== savedRubricState.bypass_incoming_followers;
+    currentBypass !== savedRubricState.bypass_incoming_followers ||
+    !stormDefenseEqual(currentStormDefense, savedRubricState.storm_defense);
   updateRulesSyncBadge(isDirty);
 }
 
@@ -566,12 +645,14 @@ function renderRulesAuthenticated(rubric) {
     const bypassToggle = document.getElementById("bypass-followers-toggle");
     const bypassEnabled = rubric.bypass_incoming_followers !== false;
     if (bypassToggle) bypassToggle.checked = bypassEnabled;
+    const stormDefense = applyStormDefenseFormState(rubric.storm_defense);
     updateSummaryBypassLabel(bypassEnabled);
     savedRubricState = {
       prompt: rubric.prompt || "",
       sensitivity: activeSensitivity,
       bounce_duration: activeBounceDuration,
-      bypass_incoming_followers: bypassEnabled
+      bypass_incoming_followers: bypassEnabled,
+      storm_defense: stormDefense
     };
     updateRulesSyncBadge(false);
   }
@@ -586,6 +667,7 @@ function renderRulesUnauthenticated() {
   if (promptEl) promptEl.value = "";
   const bypassEl = document.getElementById("bypass-followers-toggle");
   if (bypassEl) bypassEl.checked = true;
+  applyStormDefenseFormState(defaultStormDefensePolicy());
   savedRubricState = null;
   updateRulesSyncBadge(false);
 }
@@ -639,6 +721,7 @@ async function saveRules() {
   const prompt = promptEl ? promptEl.value : "";
   const bypassEl = document.getElementById("bypass-followers-toggle");
   const bypassIncomingFollowers = bypassEl ? bypassEl.checked : true;
+  const stormDefense = readStormDefenseFormState();
   try {
     const res = await fetch("/api/rules", {
       method: "POST",
@@ -648,7 +731,8 @@ async function saveRules() {
         prompt,
         sensitivity: activeSensitivity,
         bounce_duration: activeBounceDuration,
-        bypass_incoming_followers: bypassIncomingFollowers
+        bypass_incoming_followers: bypassIncomingFollowers,
+        storm_defense: stormDefense
       })
     });
     if (res.ok) {
@@ -3145,6 +3229,14 @@ function renderStorms() {
     const oon = m.unique_oon_authors_short || 0;
     const total = m.unique_authors_short || 0;
     const oonPct = Math.round((m.out_of_network_ratio || 0) * 100);
+    const oonMed = m.unique_oon_authors_medium || 0;
+    const totalMed = m.unique_authors_medium || 0;
+    const oonMedNote = oonMed > oon
+      ? ` • 30m: <strong>${oonMed}/${totalMed}</strong>`
+      : "";
+    const autoLockBadgeHtml = s.auto_threadgate_applied && s.threadgate_applied
+      ? `<span class="status-badge badge-accent badge-xs" title="Replies automatically locked by Storm Mode; auto-unlocks when storm ends if unmodified">Auto-Locked</span>`
+      : "";
     const directRatio = Number(m.direct_ratio || 0).toFixed(2);
     const dunkRatio = Number(m.dunk_ratio || 0).toFixed(1);
     const scorePct = Math.round((m.composite_score || 0) * 100);
@@ -3209,6 +3301,7 @@ function renderStorms() {
           <div class="storm-card-badges">
             <span class="status-badge ${stormSeverityBadgeClass(s.severity)}">${sevLabel}</span>
             <span class="status-badge badge-neutral">${statusLabel}</span>
+            ${autoLockBadgeHtml}
             ${targetBadgeHtml}
             <span class="cell-muted-sm">${formatDate(s.updated_at_us || s.started_at_us)}</span>
           </div>
@@ -3216,7 +3309,7 @@ function renderStorms() {
         </div>
         <div class="storm-card-post">${postHtml}</div>
         <div class="storm-card-metrics">
-          Score: <strong>${scorePct}%</strong> • OON: <strong>${oon}/${total}</strong> (${oonPct}%) • direct_ratio: ${directRatio} • dunk_ratio: ${dunkRatio}x • Bounced: <strong>${s.bounces_during_storm || 0}</strong>${escapeHtml(defensiveNote)}
+          Score: <strong>${scorePct}%</strong> • OON: <strong>${oon}/${total}</strong> (${oonPct}%)${oonMedNote} • direct_ratio: ${directRatio} • dunk_ratio: ${dunkRatio}x • Bounced: <strong>${s.bounces_during_storm || 0}</strong>${escapeHtml(defensiveNote)}
         </div>
         ${catalystHtml}
         ${stanceHtml}
@@ -3555,6 +3648,17 @@ function initEventBindings() {
   });
   const bypassToggle = document.getElementById("bypass-followers-toggle");
   if (bypassToggle) bypassToggle.addEventListener("change", markRulesDirty);
+  [
+    "storm-auto-tighten-toggle",
+    "storm-auto-detach-toggle",
+    "storm-auto-lock-toggle",
+    "storm-auto-unlock-toggle",
+    "storm-min-severity-select",
+    "storm-lock-policy-select"
+  ].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", markRulesDirty);
+  });
   const saveRulesBtn = document.getElementById("save-rules-btn");
   if (saveRulesBtn) saveRulesBtn.addEventListener("click", saveRules);
 

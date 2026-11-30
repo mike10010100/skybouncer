@@ -426,9 +426,6 @@ impl SkybouncerEngine {
                         if let Err(e) = eng.cache.prune_bounce_history(retention_cutoff) {
                             warn!(error = %e, "Failed to prune old bounce history in maintenance task");
                         }
-                        if let Err(e) = eng.flush_storm_maintenance() {
-                            warn!(error = %e, "Failed to flush storm maintenance in maintenance task");
-                        }
                         if run_vacuum {
                             if let Err(e) = eng.cache.run_incremental_vacuum_and_optimize(64) {
                                 warn!(error = %e, "Failed to run SQLite incremental_vacuum/optimize");
@@ -444,6 +441,10 @@ impl SkybouncerEngine {
                         Err(e) => {
                             warn!(error = %e, "Maintenance blocking task failed");
                         }
+                    }
+
+                    if let Err(e) = self.flush_storm_maintenance_async().await {
+                        warn!(error = %e, "Failed to flush storm maintenance in maintenance task");
                     }
 
                     self.rate_limiter.prune_stale();

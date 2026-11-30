@@ -30,11 +30,13 @@ pub async fn get_status(State(state): State<ApiState>, headers: HeaderMap) -> Js
     let rubric = if let Some(ref did) = caller_did {
         state.engine.rubric_for(did)
     } else {
+        let default_rubric = state.engine.rubric();
         RuleRubric {
             prompt: "[Protected sovereign rubric - sign in to view]".to_string(),
-            sensitivity: state.engine.rubric().sensitivity,
-            bounce_duration: state.engine.rubric().bounce_duration,
-            bypass_incoming_followers: state.engine.rubric().bypass_incoming_followers,
+            sensitivity: default_rubric.sensitivity,
+            bounce_duration: default_rubric.bounce_duration,
+            bypass_incoming_followers: default_rubric.bypass_incoming_followers,
+            storm_defense: default_rubric.storm_defense,
         }
     };
 
@@ -53,6 +55,7 @@ pub async fn get_status(State(state): State<ApiState>, headers: HeaderMap) -> Js
             threshold: rubric.sensitivity.threshold(),
             bounce_duration: rubric.bounce_duration,
             bypass_incoming_followers: rubric.bypass_incoming_followers,
+            storm_defense: rubric.storm_defense,
         },
         dry_run: state.engine.is_dry_run(),
         version: env!("CARGO_PKG_VERSION").to_string(),

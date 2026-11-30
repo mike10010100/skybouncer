@@ -107,15 +107,16 @@ pub use classifier::{
     DEFAULT_TEXT_ONLY_PRIMARY_MODEL, MAX_RUBRIC_PROMPT_CHARS,
 };
 pub use dogpile::{
-    apply_postgate_detach, apply_threadgate, canonical_focal_post_uri, compute_burst_acceleration,
-    compute_composite_score, compute_composite_score_with_metrics, compute_direct_ratio,
-    compute_dunk_ratio, compute_power_asymmetry, compute_structural_score, parse_owned_post_uri,
-    remove_threadgate, severity_from_score, CatalystInfo, DigestBounceSummary, DogpileConfig,
-    DogpileTracker, LlmStormStanceClassifier, MockStormStanceClassifier, NoopStormStanceClassifier,
-    PostEngagementSnapshot, PostgateRecord, SampleReply, StormDigestNotification, StormEvent,
-    StormMetrics, StormNotification, StormSeverity, StormStanceClassifier, StormStanceInput,
-    StormStanceVerdict, StormStatus, SurgeCandidate, ThreadgatePolicy, ThreadgateRecord,
-    MAX_DETACHED_EMBEDDING_URIS,
+    apply_postgate_detach, apply_threadgate, apply_threadgate_if_absent, canonical_focal_post_uri,
+    compute_burst_acceleration, compute_composite_score, compute_composite_score_with_metrics,
+    compute_direct_ratio, compute_dunk_ratio, compute_power_asymmetry, compute_structural_score,
+    parse_owned_post_uri, remove_threadgate, remove_threadgate_if_cid_matches, severity_from_score,
+    AutoUnlockOutcome, CatalystInfo, DigestBounceSummary, DogpileConfig, DogpileTracker,
+    LlmStormStanceClassifier, MockStormStanceClassifier, NoopStormStanceClassifier,
+    PostEngagementSnapshot, PostgateRecord, SampleReply, StormDefensePolicy,
+    StormDigestNotification, StormEvent, StormMetrics, StormNotification, StormSeverity,
+    StormStanceClassifier, StormStanceInput, StormStanceVerdict, StormStatus, SurgeCandidate,
+    ThreadgatePolicy, ThreadgateRecord, MAX_DETACHED_EMBEDDING_URIS,
 };
 pub use engine::{
     simulate::{SimulateTierStage, SimulationInputs, SimulationResult},

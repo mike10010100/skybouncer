@@ -32,8 +32,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use skybouncer::classifier::{MockClassifier, RuleRubric, Sensitivity, Verdict, ViolationCategory};
 use skybouncer::cli::format_final_telemetry;
 use skybouncer::dogpile::{
-    CatalystInfo, DogpileConfig, MockStormStanceClassifier, PostEngagementSnapshot, StormEvent,
-    StormMetrics, StormSeverity, StormStanceVerdict, StormStatus, SurgeCandidate, ThreadgatePolicy,
+    CatalystInfo, DogpileConfig, MockStormStanceClassifier, PostEngagementSnapshot,
+    StormDefensePolicy, StormEvent, StormMetrics, StormSeverity, StormStanceVerdict, StormStatus,
+    SurgeCandidate, ThreadgatePolicy,
 };
 use skybouncer::engine::{EngineStatsSnapshot, SkybouncerConfig, SkybouncerEngineBuilder};
 use skybouncer::enricher::{AuthorContext, MockContextEnricher};
@@ -48,11 +49,13 @@ use skybouncer::web::{
 use skybouncer::BotCommandHandler;
 
 type StoredRecordMap = Arc<Mutex<HashMap<(String, String, String), serde_json::Value>>>;
+type StoredCidMap = Arc<Mutex<HashMap<(String, String, String), String>>>;
 type WriteOpLog = Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
 
 struct GateMockPds {
     server: MockServer,
     stored_records: StoredRecordMap,
+    stored_cids: StoredCidMap,
     write_ops: WriteOpLog,
 }
 
@@ -60,9 +63,11 @@ impl GateMockPds {
     async fn start() -> Self {
         let server = MockServer::start().await;
         let stored_records: StoredRecordMap = Arc::new(Mutex::new(HashMap::new()));
+        let stored_cids: StoredCidMap = Arc::new(Mutex::new(HashMap::new()));
         let write_ops: WriteOpLog = Arc::new(Mutex::new(Vec::new()));
 
         let store_create = Arc::clone(&stored_records);
+        let cids_create = Arc::clone(&stored_cids);
         let ops_create = Arc::clone(&write_ops);
         Mock::given(method("POST"))
             .and(path("/xrpc/com.atproto.repo.createRecord"))
@@ -74,9 +79,12 @@ impl GateMockPds {
                 let uri = format!("at://{repo}/{collection}/{rkey}");
                 let cid = format!("bafy{rkey}cid");
                 store_create.lock().insert(
-                    (repo, collection.clone(), rkey.clone()),
+                    (repo.clone(), collection.clone(), rkey.clone()),
                     body["record"].clone(),
                 );
+                cids_create
+                    .lock()
+                    .insert((repo, collection.clone(), rkey), cid.clone());
                 ops_create
                     .lock()
                     .push(("createRecord".to_string(), collection, body));
@@ -86,6 +94,7 @@ impl GateMockPds {
             .await;
 
         let store_put = Arc::clone(&stored_records);
+        let cids_put = Arc::clone(&stored_cids);
         let ops_put = Arc::clone(&write_ops);
         Mock::given(method("POST"))
             .and(path("/xrpc/com.atproto.repo.putRecord"))
@@ -97,9 +106,12 @@ impl GateMockPds {
                 let uri = format!("at://{repo}/{collection}/{rkey}");
                 let cid = format!("bafy{rkey}putcid");
                 store_put.lock().insert(
-                    (repo, collection.clone(), rkey.clone()),
+                    (repo.clone(), collection.clone(), rkey.clone()),
                     body["record"].clone(),
                 );
+                cids_put
+                    .lock()
+                    .insert((repo, collection.clone(), rkey), cid.clone());
                 ops_put
                     .lock()
                     .push(("putRecord".to_string(), collection, body));
@@ -109,6 +121,7 @@ impl GateMockPds {
             .await;
 
         let store_get = Arc::clone(&stored_records);
+        let cids_get = Arc::clone(&stored_cids);
         Mock::given(method("GET"))
             .and(path("/xrpc/com.atproto.repo.getRecord"))
             .respond_with(move |req: &wiremock::Request| {
@@ -125,9 +138,14 @@ impl GateMockPds {
                 }
                 let guard = store_get.lock();
                 if let Some(val) = guard.get(&(repo.clone(), collection.clone(), rkey.clone())) {
+                    let cid = cids_get
+                        .lock()
+                        .get(&(repo.clone(), collection.clone(), rkey.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| format!("bafy{rkey}getcid"));
                     ResponseTemplate::new(200).set_body_json(json!({
                         "uri": format!("at://{repo}/{collection}/{rkey}"),
-                        "cid": format!("bafy{rkey}getcid"),
+                        "cid": cid,
                         "value": val
                     }))
                 } else {
@@ -141,6 +159,7 @@ impl GateMockPds {
             .await;
 
         let store_del = Arc::clone(&stored_records);
+        let cids_del = Arc::clone(&stored_cids);
         let ops_del = Arc::clone(&write_ops);
         Mock::given(method("POST"))
             .and(path("/xrpc/com.atproto.repo.deleteRecord"))
@@ -149,7 +168,10 @@ impl GateMockPds {
                 let repo = body["repo"].as_str().unwrap_or("").to_string();
                 let collection = body["collection"].as_str().unwrap_or("").to_string();
                 let rkey = body["rkey"].as_str().unwrap_or("").to_string();
-                store_del.lock().remove(&(repo, collection.clone(), rkey));
+                store_del
+                    .lock()
+                    .remove(&(repo.clone(), collection.clone(), rkey.clone()));
+                cids_del.lock().remove(&(repo, collection.clone(), rkey));
                 ops_del
                     .lock()
                     .push(("deleteRecord".to_string(), collection, body));
@@ -167,6 +189,7 @@ impl GateMockPds {
         Self {
             server,
             stored_records,
+            stored_cids,
             write_ops,
         }
     }
@@ -274,6 +297,8 @@ fn test_sqlite_dogpile_events_crud_and_transitions() {
         )),
         bounces_during_storm: 0,
         threadgate_applied: false,
+        auto_threadgate_applied: false,
+        auto_threadgate_cid: None,
         postgate_detaches_applied: 0,
     };
 
@@ -669,6 +694,8 @@ async fn test_engine_threadgate_and_postgate_live_and_dry_run() {
             stance: None,
             bounces_during_storm: 0,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         })
         .unwrap();
@@ -774,6 +801,8 @@ async fn test_engine_threadgate_and_postgate_live_and_dry_run() {
             stance: None,
             bounces_during_storm: 0,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         })
         .unwrap();
@@ -987,6 +1016,8 @@ async fn test_bot_storm_commands_and_authorization() {
             stance: None,
             bounces_during_storm: 0,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         })
         .unwrap();
@@ -1018,6 +1049,8 @@ async fn test_bot_storm_commands_and_authorization() {
             stance: None,
             bounces_during_storm: 4,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         })
         .unwrap();
@@ -1163,6 +1196,8 @@ async fn test_web_api_storms_endpoints_auth_prometheus_and_cli() {
             stance: None,
             bounces_during_storm: 2,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         })
         .unwrap();
@@ -1186,6 +1221,8 @@ async fn test_web_api_storms_endpoints_auth_prometheus_and_cli() {
             stance: None,
             bounces_during_storm: 0,
             threadgate_applied: false,
+            auto_threadgate_applied: false,
+            auto_threadgate_cid: None,
             postgate_detaches_applied: 0,
         })
         .unwrap();
@@ -1667,6 +1704,8 @@ async fn test_pr2_dogpile_lifecycle_rehydration_high_water_and_dedup() {
         stance: None,
         bounces_during_storm: 2,
         threadgate_applied: false,
+        auto_threadgate_applied: false,
+        auto_threadgate_cid: None,
         postgate_detaches_applied: 0,
     };
     let (exp_id, inserted) = shared_cache
@@ -1694,6 +1733,8 @@ async fn test_pr2_dogpile_lifecycle_rehydration_high_water_and_dedup() {
         stance: None,
         bounces_during_storm: 4,
         threadgate_applied: false,
+        auto_threadgate_applied: false,
+        auto_threadgate_cid: None,
         postgate_detaches_applied: 0,
     };
     let (fresh_id, inserted2) = shared_cache
@@ -2051,4 +2092,725 @@ async fn test_pr2_dogpile_stale_commit_clock_and_heuristic_prefilter_recording()
         storm_notif.storm.metrics.violation_rate > 0.0,
         "heuristic pre-filter violation must be recorded into dogpile_tracker eval_outcomes"
     );
+}
+
+#[tokio::test]
+async fn test_storm_mode_auto_tighten_sensitivity_reverts_on_exit() {
+    let alice = "did:plc:alice";
+    let pds = GateMockPds::start().await;
+    let cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let follow_graph = Arc::new(FollowGraph::new());
+    let gate = Arc::new(NonFollowedGate::new(Arc::clone(&follow_graph)));
+
+    // Medium sensitivity (0.75 threshold) + default auto_tighten_sensitivity = true
+    let rubric = RuleRubric::new("Block harassment", Sensitivity::Medium);
+    let modlist_manager = Arc::new(
+        ModListManager::from_shared_cache(Arc::clone(&cache))
+            .with_rubric(rubric.clone())
+            .with_dry_run(true),
+    );
+    let mut protected = HashSet::new();
+    protected.insert(alice.to_string());
+    let mut cfg = SkybouncerConfig::new(protected, rubric).with_dry_run(true);
+    cfg.pds_endpoint = Some(pds.server.uri());
+
+    // Borderline violation at 0.65: below Medium (0.75), above High (0.60)
+    let classifier = Arc::new(MockClassifier::new(Verdict::violation(
+        ViolationCategory::Harassment,
+        0.65,
+        "borderline insult",
+    )));
+
+    let engine = SkybouncerEngineBuilder::new(cfg)
+        .with_cache(cache)
+        .with_follow_graph(follow_graph)
+        .with_gate(gate)
+        .with_classifier(classifier)
+        .with_modlist_manager(modlist_manager)
+        .with_pds_client(Arc::new(pds.client(alice)))
+        .build()
+        .unwrap();
+
+    let make_borderline = |rkey: &str, author: &str| skybouncer::matcher::Interaction {
+        post_uri: format!("at://{author}/app.bsky.feed.post/{rkey}"),
+        post_cid: Some(format!("cid_{rkey}")),
+        author_did: author.to_string(),
+        target_did: alice.to_string(),
+        text: "borderline snark".to_string(),
+        interaction_type: skybouncer::matcher::InteractionType::DirectReply,
+        parent_uri: Some(format!("at://{alice}/app.bsky.feed.post/3root")),
+        root_uri: Some(format!("at://{alice}/app.bsky.feed.post/3root")),
+        quote_uri: None,
+        created_at_us: current_time_us(),
+        image_cids: Vec::new(),
+        image_alts: Vec::new(),
+        enriched_context: None,
+        rubric: None,
+    };
+
+    // 1. Normal mode: 0.65 < 0.75 -> BelowThreshold
+    assert_eq!(
+        engine.effective_rubric_for(alice).sensitivity,
+        Sensitivity::Medium
+    );
+    let normal_out = engine
+        .process_interaction(make_borderline("r1", "did:plc:troll1"))
+        .await
+        .unwrap();
+    assert!(!normal_out.is_bounced());
+
+    // 2. Storm Mode active: tightens Medium -> High (0.60) -> 0.65 IS bounced!
+    engine.set_storm_mode(alice, true);
+    assert_eq!(
+        engine.effective_rubric_for(alice).sensitivity,
+        Sensitivity::High
+    );
+    let storm_out = engine
+        .process_interaction(make_borderline("r2", "did:plc:troll2"))
+        .await
+        .unwrap();
+    assert!(storm_out.is_bounced());
+
+    // 3. Storm Mode disabled: reverts to Medium (0.75) -> 0.65 BelowThreshold again!
+    engine.set_storm_mode_async(alice, false).await;
+    assert_eq!(
+        engine.effective_rubric_for(alice).sensitivity,
+        Sensitivity::Medium
+    );
+    let reverted_out = engine
+        .process_interaction(make_borderline("r3", "did:plc:troll3"))
+        .await
+        .unwrap();
+    assert!(!reverted_out.is_bounced());
+
+    // 4. Disabling auto_tighten_sensitivity keeps sensitivity fixed even in Storm Mode
+    let no_tighten = RuleRubric::new("Block harassment", Sensitivity::Medium)
+        .with_storm_defense(StormDefensePolicy::default().with_auto_tighten_sensitivity(false));
+    engine.set_rubric(no_tighten);
+    engine.set_storm_mode(alice, true);
+    assert_eq!(
+        engine.effective_rubric_for(alice).sensitivity,
+        Sensitivity::Medium
+    );
+    let fixed_out = engine
+        .process_interaction(make_borderline("r4", "did:plc:troll4"))
+        .await
+        .unwrap();
+    assert!(!fixed_out.is_bounced());
+}
+
+#[tokio::test]
+async fn test_storm_mode_active_auto_detach_auto_lock_and_cid_safe_auto_unlock() {
+    let alice = "did:plc:alice";
+    let focal_auto = "at://did:plc:alice/app.bsky.feed.post/3kauto1";
+    let focal_edited = "at://did:plc:alice/app.bsky.feed.post/3kedited";
+    let focal_manual = "at://did:plc:alice/app.bsky.feed.post/3kmanual";
+    let cat_qt = "at://did:plc:bigcat/app.bsky.feed.post/3kcat1";
+
+    let pds = GateMockPds::start().await;
+    // Pre-seed a manual user threadgate on `focal_manual` — Storm Mode must NEVER overwrite it!
+    pds.stored_records.lock().insert(
+        (
+            alice.to_string(),
+            "app.bsky.feed.threadgate".to_string(),
+            "3kmanual".to_string(),
+        ),
+        json!({
+            "$type": "app.bsky.feed.threadgate",
+            "post": focal_manual,
+            "allow": [],
+            "createdAt": "2026-11-29T00:00:00Z"
+        }),
+    );
+    pds.stored_cids.lock().insert(
+        (
+            alice.to_string(),
+            "app.bsky.feed.threadgate".to_string(),
+            "3kmanual".to_string(),
+        ),
+        "bafy-user-manual-lock".to_string(),
+    );
+
+    let defense = StormDefensePolicy::default()
+        .with_auto_tighten_sensitivity(true)
+        .with_auto_detach_quotes(true)
+        .with_auto_lock_replies(true)
+        .with_auto_shield_min_severity(StormSeverity::High)
+        .with_auto_lock_policy(ThreadgatePolicy::FollowingOnly)
+        .with_auto_unlock_on_resolve(true);
+    let rubric =
+        RuleRubric::new("Block harassment", Sensitivity::Medium).with_storm_defense(defense);
+
+    let cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let follow_graph = Arc::new(FollowGraph::new());
+    let gate = Arc::new(NonFollowedGate::new(Arc::clone(&follow_graph)));
+    let modlist_manager = Arc::new(
+        ModListManager::from_shared_cache(Arc::clone(&cache))
+            .with_rubric(rubric.clone())
+            .with_dry_run(false),
+    );
+    let mut protected = HashSet::new();
+    protected.insert(alice.to_string());
+
+    let dogpile_cfg = DogpileConfig::default()
+        .with_storm_mode_ttl(Duration::from_secs(60))
+        .with_structural_trigger_score(0.40)
+        .with_confirmed_score_threshold(0.60);
+    let mut cfg = SkybouncerConfig::new(protected, rubric)
+        .with_dry_run(false)
+        .with_dogpile_config(dogpile_cfg);
+    cfg.pds_endpoint = Some(pds.server.uri());
+
+    let enricher = Arc::new(MockContextEnricher::new());
+    for focal in [focal_auto, focal_edited, focal_manual] {
+        enricher.set_post_engagement(PostEngagementSnapshot {
+            uri: focal.to_string(),
+            author_did: alice.to_string(),
+            author_handle: Some("alice.bsky.social".to_string()),
+            author_followers: Some(500),
+            text: "My focal post".to_string(),
+            reply_count: 80,
+            repost_count: 2,
+            like_count: 10,
+            quote_count: 25,
+        });
+    }
+    enricher.set_post_engagement(PostEngagementSnapshot {
+        uri: cat_qt.to_string(),
+        author_did: "did:plc:bigcat".to_string(),
+        author_handle: Some("bigcat.bsky.social".to_string()),
+        author_followers: Some(50_000),
+        text: "Ratio this person".to_string(),
+        reply_count: 12,
+        repost_count: 150,
+        like_count: 900,
+        quote_count: 20,
+    });
+    enricher.set_target(
+        alice,
+        AuthorContext {
+            handle: Some("alice.bsky.social".to_string()),
+            followers_count: Some(500),
+            ..Default::default()
+        },
+    );
+    enricher.set_target(
+        "did:plc:bigcat",
+        AuthorContext {
+            handle: Some("bigcat.bsky.social".to_string()),
+            followers_count: Some(50_000),
+            ..Default::default()
+        },
+    );
+
+    let engine = SkybouncerEngineBuilder::new(cfg)
+        .with_cache(Arc::clone(&cache))
+        .with_follow_graph(follow_graph)
+        .with_gate(gate)
+        .with_enricher(enricher)
+        .with_classifier(Arc::new(MockClassifier::permitted()))
+        .with_modlist_manager(modlist_manager)
+        .with_pds_client(Arc::new(pds.client(alice)))
+        .with_storm_stance_classifier(Arc::new(MockStormStanceClassifier::new(
+            StormStanceVerdict::new(true, 0.92, "dogpile", "Coordinated quote dunk", "mock"),
+        )))
+        .build()
+        .unwrap();
+
+    let make_candidate = |focal: &str| SurgeCandidate {
+        target_did: alice.to_string(),
+        focal_post_uri: focal.to_string(),
+        observed_at_us: skybouncer::time::monotonic_time_us(),
+        initial_metrics: StormMetrics {
+            unique_authors_short: 25,
+            unique_oon_authors_short: 24,
+            out_of_network_ratio: 0.96,
+            burst_z_score: 6.5,
+            ..Default::default()
+        },
+        sample_replies: vec![],
+        recent_quote_uris: vec![cat_qt.to_string()],
+    };
+
+    let mut storm_rx = engine.subscribe_storm_alerts();
+
+    // 1. Auto-detach + Auto-lock on `focal_auto`
+    let ev1 = engine
+        .evaluate_storm_candidate(make_candidate(focal_auto))
+        .await
+        .unwrap()
+        .expect("severe storm confirmed");
+    assert!(ev1.severity >= StormSeverity::High);
+    assert!(ev1.threadgate_applied);
+    assert!(ev1.auto_threadgate_applied);
+    assert_eq!(
+        ev1.auto_threadgate_cid.as_deref(),
+        Some("bafy3kauto1putcid")
+    );
+    assert_eq!(ev1.postgate_detaches_applied, 1);
+
+    let notif = storm_rx.try_recv().expect("storm notification emitted");
+    assert!(notif
+        .auto_actions
+        .iter()
+        .any(|a| a.contains("Sensitivity tightened")));
+    assert!(notif
+        .auto_actions
+        .iter()
+        .any(|a| a.contains("Auto-detached 1 catalyst")));
+    assert!(notif
+        .auto_actions
+        .iter()
+        .any(|a| a.contains("Auto-locked replies")));
+
+    // 2. Dismissing `ev1` with matching CID auto-unlocks on PDS!
+    let (dismissed, auto_unlocked) = engine
+        .dismiss_storm_async(Some(alice), ev1.id)
+        .await
+        .unwrap();
+    assert!(dismissed);
+    assert!(auto_unlocked);
+    let after_dismiss = cache.get_storm(ev1.id).unwrap().unwrap();
+    assert!(!after_dismiss.threadgate_applied);
+    assert!(!after_dismiss.auto_threadgate_applied);
+    assert!(after_dismiss.auto_threadgate_cid.is_none());
+    assert!(!pds.stored_records.lock().contains_key(&(
+        alice.to_string(),
+        "app.bsky.feed.threadgate".to_string(),
+        "3kauto1".to_string()
+    )));
+
+    // 3. Auto-lock on `focal_edited`, then simulate user editing the threadgate on Bluesky (CID changes).
+    // Exiting Storm Mode via `set_storm_mode_async(alice, false)` MUST preserve the user's edited lock!
+    let ev2 = engine
+        .evaluate_storm_candidate(make_candidate(focal_edited))
+        .await
+        .unwrap()
+        .expect("second severe storm confirmed");
+    assert!(ev2.auto_threadgate_applied);
+    pds.stored_cids.lock().insert(
+        (
+            alice.to_string(),
+            "app.bsky.feed.threadgate".to_string(),
+            "3kedited".to_string(),
+        ),
+        "bafy-user-edited-on-bsky".to_string(),
+    );
+    let unlocked_edited = engine.set_storm_mode_async(alice, false).await;
+    assert_eq!(
+        unlocked_edited, 0,
+        "user-edited threadgate CID must NOT be auto-unlocked"
+    );
+    let after_edited = cache.get_storm(ev2.id).unwrap().unwrap();
+    assert!(
+        after_edited.threadgate_applied,
+        "lock remains applied after user edited it"
+    );
+    assert!(
+        !after_edited.auto_threadgate_applied,
+        "promoted to manual lock"
+    );
+    assert!(pds.stored_records.lock().contains_key(&(
+        alice.to_string(),
+        "app.bsky.feed.threadgate".to_string(),
+        "3kedited".to_string()
+    )));
+
+    // 4. Pre-existing manual lock on `focal_manual` is NEVER overwritten by Storm Mode auto-lock!
+    let ev3 = engine
+        .evaluate_storm_candidate(make_candidate(focal_manual))
+        .await
+        .unwrap()
+        .expect("third severe storm confirmed");
+    assert!(
+        !ev3.auto_threadgate_applied,
+        "must not claim ownership of pre-existing manual threadgate"
+    );
+    assert_eq!(
+        pds.stored_cids
+            .lock()
+            .get(&(
+                alice.to_string(),
+                "app.bsky.feed.threadgate".to_string(),
+                "3kmanual".to_string()
+            ))
+            .map(String::as_str),
+        Some("bafy-user-manual-lock")
+    );
+
+    // 5. AlreadyAbsent + auto_unlock_on_resolve=false branches in try_auto_unlock_storm
+    let focal_absent = "at://did:plc:alice/app.bsky.feed.post/3kabsent";
+    let absent_storm = StormEvent {
+        id: 999,
+        target_did: alice.to_string(),
+        target_handle: Some("alice.bsky.social".to_string()),
+        focal_post_uri: focal_absent.to_string(),
+        focal_post_snippet: "already unlocked".to_string(),
+        status: StormStatus::Active,
+        severity: StormSeverity::High,
+        started_at_us: 1,
+        updated_at_us: 1,
+        resolved_at_us: None,
+        metrics: StormMetrics::default(),
+        top_catalyst: None,
+        catalyst_qt_uris: vec![],
+        stance: None,
+        bounces_during_storm: 0,
+        threadgate_applied: true,
+        auto_threadgate_applied: true,
+        auto_threadgate_cid: Some("bafy-gone".to_string()),
+        postgate_detaches_applied: 0,
+    };
+    assert!(!engine.try_auto_unlock_storm(&absent_storm).await);
+
+    engine.set_rubric(
+        RuleRubric::new("Block harassment", Sensitivity::Medium)
+            .with_storm_defense(defense.with_auto_unlock_on_resolve(false)),
+    );
+    assert!(!engine.try_auto_unlock_storm(&absent_storm).await);
+
+    // 6. Startup reconciliation of an expired auto-locked storm + flush_storm_maintenance_async!
+    let focal_restart = "at://did:plc:alice/app.bsky.feed.post/3krestart";
+    pds.stored_records.lock().insert(
+        (
+            alice.to_string(),
+            "app.bsky.feed.threadgate".to_string(),
+            "3krestart".to_string(),
+        ),
+        json!({
+            "$type": "app.bsky.feed.threadgate",
+            "post": focal_restart,
+            "allow": [],
+            "createdAt": "2026-11-29T00:00:00Z"
+        }),
+    );
+    pds.stored_cids.lock().insert(
+        (
+            alice.to_string(),
+            "app.bsky.feed.threadgate".to_string(),
+            "3krestart".to_string(),
+        ),
+        "bafy-restart-auto".to_string(),
+    );
+    let restart_cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let expired_id = restart_cache
+        .upsert_active_storm(&StormEvent {
+            id: 0,
+            target_did: alice.to_string(),
+            target_handle: Some("alice.bsky.social".to_string()),
+            focal_post_uri: focal_restart.to_string(),
+            focal_post_snippet: "expired while offline".to_string(),
+            status: StormStatus::Active,
+            severity: StormSeverity::Critical,
+            started_at_us: 1,
+            updated_at_us: 1,
+            resolved_at_us: None,
+            metrics: StormMetrics::default(),
+            top_catalyst: None,
+            catalyst_qt_uris: vec![],
+            stance: None,
+            bounces_during_storm: 0,
+            threadgate_applied: true,
+            auto_threadgate_applied: true,
+            auto_threadgate_cid: Some("bafy-restart-auto".to_string()),
+            postgate_detaches_applied: 0,
+        })
+        .unwrap();
+
+    let mut restart_protected = HashSet::new();
+    restart_protected.insert(alice.to_string());
+    let restart_rubric =
+        RuleRubric::new("Block harassment", Sensitivity::Medium).with_storm_defense(defense);
+    let mut restart_cfg = SkybouncerConfig::new(restart_protected, restart_rubric.clone())
+        .with_dry_run(false)
+        .with_dogpile_config(DogpileConfig::default().with_storm_mode_ttl(Duration::from_secs(60)));
+    restart_cfg.pds_endpoint = Some(pds.server.uri());
+    let restart_fg = Arc::new(FollowGraph::new());
+    let restart_engine = SkybouncerEngineBuilder::new(restart_cfg)
+        .with_cache(Arc::clone(&restart_cache))
+        .with_follow_graph(Arc::clone(&restart_fg))
+        .with_gate(Arc::new(NonFollowedGate::new(restart_fg)))
+        .with_classifier(Arc::new(MockClassifier::permitted()))
+        .with_modlist_manager(Arc::new(
+            ModListManager::from_shared_cache(Arc::clone(&restart_cache))
+                .with_rubric(restart_rubric)
+                .with_dry_run(false),
+        ))
+        .with_pds_client(Arc::new(pds.client(alice)))
+        .build()
+        .unwrap();
+
+    // Immediately after startup, Storm Mode is NOT active, yet the first async sweep unlocks it!
+    assert!(!restart_engine.is_storm_mode_active(alice));
+    let unlocked_on_sweep = restart_engine
+        .flush_storm_maintenance_async()
+        .await
+        .unwrap();
+    assert_eq!(unlocked_on_sweep, 1);
+    let resolved_row = restart_cache.get_storm(expired_id).unwrap().unwrap();
+    assert_eq!(resolved_row.status, StormStatus::Resolved);
+    assert!(!resolved_row.threadgate_applied);
+    assert!(!resolved_row.auto_threadgate_applied);
+    assert!(!pds.stored_records.lock().contains_key(&(
+        alice.to_string(),
+        "app.bsky.feed.threadgate".to_string(),
+        "3krestart".to_string()
+    )));
+}
+
+#[tokio::test]
+async fn test_bot_storm_defense_config_commands_and_persistence() {
+    let alice = "did:plc:alice";
+    let pds = GateMockPds::start().await;
+    let cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let registry = Arc::new(skybouncer::TenantRegistry::open_in_memory().unwrap());
+    registry
+        .register_or_update(
+            &skybouncer::Tenant::new(alice)
+                .with_handle("alice.bsky.social")
+                .with_rubric(RuleRubric::new("Block spam", Sensitivity::Medium)),
+        )
+        .unwrap();
+
+    let follow_graph = Arc::new(FollowGraph::new());
+    let gate = Arc::new(NonFollowedGate::new(Arc::clone(&follow_graph)));
+    let modlist_manager = Arc::new(
+        ModListManager::from_shared_cache(Arc::clone(&cache))
+            .with_rubric(RuleRubric::default())
+            .with_dry_run(true),
+    );
+    let mut protected = HashSet::new();
+    protected.insert(alice.to_string());
+    let mut cfg = SkybouncerConfig::new(protected, RuleRubric::default()).with_dry_run(true);
+    cfg.pds_endpoint = Some(pds.server.uri());
+
+    let engine = SkybouncerEngineBuilder::new(cfg)
+        .with_cache(cache)
+        .with_tenant_registry(Arc::clone(&registry))
+        .with_follow_graph(follow_graph)
+        .with_gate(gate)
+        .with_classifier(Arc::new(MockClassifier::permitted()))
+        .with_modlist_manager(modlist_manager)
+        .with_pds_client(Arc::new(pds.client(alice)))
+        .build()
+        .unwrap();
+
+    let engine = Arc::new(engine);
+    let handler = BotCommandHandler::new(Arc::clone(&engine), "did:plc:bot").with_dm_rate_limit(
+        100,
+        Duration::from_secs(60),
+        Duration::ZERO,
+    );
+
+    let cfg_reply = handler.handle_command(alice, "storm config").await.unwrap();
+    assert!(cfg_reply.contains("Auto-tighten sensitivity: **ON**"));
+    assert!(cfg_reply.contains("Auto-detach catalyst QTs: **OFF**"));
+    assert!(cfg_reply.contains("Auto-lock replies: **OFF**"));
+
+    let r1 = handler
+        .handle_command(alice, "storm tighten off")
+        .await
+        .unwrap();
+    assert!(r1.contains("disabled"));
+
+    let r2 = handler
+        .handle_command(alice, "storm autodetach on")
+        .await
+        .unwrap();
+    assert!(r2.contains("enabled"));
+
+    let r3 = handler
+        .handle_command(alice, "storm autolock on nobody")
+        .await
+        .unwrap();
+    assert!(r3.contains("enabled"));
+    assert!(r3.contains("Nobody"));
+
+    let r4 = handler
+        .handle_command(alice, "storm autounlock off")
+        .await
+        .unwrap();
+    assert!(r4.contains("disabled"));
+
+    let r5 = handler
+        .handle_command(alice, "storm severity high")
+        .await
+        .unwrap();
+    assert!(r5.contains("HIGH"));
+
+    // Verify all settings persisted to TenantRegistry
+    let persisted = registry.get_rubric(alice).unwrap().unwrap().storm_defense;
+    assert!(!persisted.auto_tighten_sensitivity);
+    assert!(persisted.auto_detach_quotes);
+    assert!(persisted.auto_lock_replies);
+    assert_eq!(persisted.auto_lock_policy, ThreadgatePolicy::Nobody);
+    assert!(!persisted.auto_unlock_on_resolve);
+    assert_eq!(persisted.auto_shield_min_severity, StormSeverity::High);
+
+    // `rules` command reflects Storm Defenses summary
+    let rules_txt = handler.handle_command(alice, "rules").await.unwrap();
+    assert!(rules_txt.contains("Storm Defenses:"));
+    assert!(rules_txt.contains("Auto-detach QTs ON"));
+
+    // Usage / validation error paths & additional subcommand forms
+    assert!(handler
+        .handle_command(alice, "storm severity bogus")
+        .await
+        .unwrap()
+        .contains("Invalid severity"));
+    assert!(handler
+        .handle_command(alice, "storm severity")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm severity high extra")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autolock")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autolock on invalid_policy")
+        .await
+        .unwrap()
+        .contains("Invalid lock policy"));
+    assert!(handler
+        .handle_command(alice, "storm autolock policy")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autolock policy invalid_pol")
+        .await
+        .unwrap()
+        .contains("Invalid lock policy"));
+    assert!(handler
+        .handle_command(alice, "storm autolock policy followers")
+        .await
+        .unwrap()
+        .contains("Followers & people you follow"));
+    assert!(handler
+        .handle_command(alice, "storm autolock mentions")
+        .await
+        .unwrap()
+        .contains("Mentioned accounts only"));
+    assert!(handler
+        .handle_command(alice, "storm autolock bogus")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autolock off")
+        .await
+        .unwrap()
+        .contains("disabled"));
+    assert!(handler
+        .handle_command(alice, "storm autodetach off")
+        .await
+        .unwrap()
+        .contains("disabled"));
+    assert!(handler
+        .handle_command(alice, "storm autodetach")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autodetach on extra")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autounlock on")
+        .await
+        .unwrap()
+        .contains("enabled"));
+    assert!(handler
+        .handle_command(alice, "storm autounlock")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm autounlock on extra")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm tighten maybe")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+    assert!(handler
+        .handle_command(alice, "storm tighten on extra")
+        .await
+        .unwrap()
+        .contains("Usage:"));
+
+    // `storm on` / `storm off` with tightening enabled and an auto-locked storm (dry-run unlock!)
+    let _ = handler
+        .handle_command(alice, "storm tighten on")
+        .await
+        .unwrap();
+    let on_reply = handler.handle_command(alice, "storm on").await.unwrap();
+    assert!(on_reply.contains("Sensitivity temporarily tightened (medium -> high)"));
+
+    engine
+        .cache()
+        .upsert_active_storm(&StormEvent {
+            id: 0,
+            target_did: alice.to_string(),
+            target_handle: Some("alice.bsky.social".to_string()),
+            focal_post_uri: format!("at://{alice}/app.bsky.feed.post/3kbotauto"),
+            focal_post_snippet: "auto locked post".to_string(),
+            status: StormStatus::Active,
+            severity: StormSeverity::Critical,
+            started_at_us: current_time_us(),
+            updated_at_us: current_time_us(),
+            resolved_at_us: None,
+            metrics: StormMetrics::default(),
+            top_catalyst: None,
+            catalyst_qt_uris: vec![],
+            stance: None,
+            bounces_during_storm: 2,
+            threadgate_applied: true,
+            auto_threadgate_applied: true,
+            auto_threadgate_cid: Some("bafy-dry-auto".to_string()),
+            postgate_detaches_applied: 0,
+        })
+        .unwrap();
+    let storms_list_reply = handler.handle_command(alice, "storms").await.unwrap();
+    assert!(storms_list_reply.contains("Replies Auto-Locked"));
+
+    let off_reply = handler.handle_command(alice, "storm off").await.unwrap();
+    assert!(off_reply.contains("Storm Mode DISABLED"));
+    assert!(off_reply.contains("Automatically unlocked 1 Skybouncer-applied reply lock(s)"));
+
+    // Single-tenant non-enrolled fallback path in persist_storm_defense
+    let st_cache = Arc::new(DeduplicationCache::open_in_memory().unwrap());
+    let mut st_protected = HashSet::new();
+    st_protected.insert(alice.to_string());
+    let st_cfg = SkybouncerConfig::new(st_protected, RuleRubric::default()).with_dry_run(true);
+    let st_fg = Arc::new(FollowGraph::new());
+    let st_engine = SkybouncerEngineBuilder::new(st_cfg)
+        .with_cache(Arc::clone(&st_cache))
+        .with_follow_graph(Arc::clone(&st_fg))
+        .with_gate(Arc::new(NonFollowedGate::new(st_fg)))
+        .with_classifier(Arc::new(MockClassifier::permitted()))
+        .with_modlist_manager(Arc::new(
+            ModListManager::from_shared_cache(st_cache)
+                .with_rubric(RuleRubric::default())
+                .with_dry_run(true),
+        ))
+        .with_pds_client(Arc::new(pds.client(alice)))
+        .build()
+        .unwrap();
+    let st_bot = BotCommandHandler::new(Arc::new(st_engine), "did:plc:bot");
+    let st_res = st_bot
+        .handle_command(alice, "storm autodetach on")
+        .await
+        .unwrap();
+    assert!(st_res.contains("enabled"));
 }

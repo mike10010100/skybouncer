@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.12] - 2026-11-29
+
+### Added
+
+- **Slow-Burn Dogpile Detection & Active Storm Mode Defenses (`src/dogpile/{types,math,tracker,stance,gates}.rs`, `src/classifier/rubric.rs`, `src/engine/{tenant_ops,processing,storm_ops,lifecycle}.rs`)**:
+  - Added 30-minute rolling medium-window slow-burn dogpile detection (`DogpileConfig::min_unique_authors_medium`, default `15`, configurable via `SKYBOUNCER_DOGPILE_MIN_UNIQUE_AUTHORS_MEDIUM`), O(1) `medium_author_counts`/`medium_oon_author_counts` tracking, medium-window velocity/OON scoring in `compute_structural_score`, and 30m slow-burn context in Stage 3 LLM stance prompts and storm alerts.
+  - Added configurable per-tenant `StormDefensePolicy` on `RuleRubric`, persisted via SQLite schema v2 (`tenants.storm_defense_json`, `dogpile_events.auto_threadgate_applied` & `auto_threadgate_cid`) and sovereign ATProto PDS configuration (`social.skybouncer.config`):
+    - **Auto-tighten sensitivity (+1 notch: `Low → Medium`, `Medium → High`) while Storm Mode is active** (enabled by default; automatically reverts when Storm Mode ends).
+    - **Opt-in auto-detach of catalyst quote-posts (`app.bsky.feed.postgate`)** on severe storms at or above configurable `auto_shield_min_severity` (default `Critical`, off by default).
+    - **Opt-in non-destructive auto-lock of replies (`app.bsky.feed.threadgate`)** on severe storms with configurable `auto_lock_policy` (default `FollowingOnly`, off by default); inspects PDS via `apply_threadgate_if_absent` and never overwrites an existing manual threadgate.
+    - **CID-verified auto-unlock on storm resolution / exit / dismissal** (enabled by default); strictly deletes only unmodified Skybouncer-applied auto-threadgates (`remove_threadgate_if_cid_matches`) and preserves any threadgate edited by the user on Bluesky.
+  - Exposed `storm_defense` across `/api/rules`, `/api/me`, `/api/status`, the **House Rules** dashboard tab (`Storm Mode Active Defenses` fieldset), and DM bot commands (`storm config`, `storm tighten`, `storm autodetach`, `storm autolock`, `storm autounlock`, `storm severity`), and surfaced automated defense actions in Storm Mode DM alerts and Radar cards.
+
 ## [0.3.11] - 2026-11-29
 
 ### Added
