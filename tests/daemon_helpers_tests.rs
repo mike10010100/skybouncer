@@ -495,3 +495,88 @@ fn config_env_wiring_reads_newly_wired_variables() {
     assert_eq!(cfg2.evaluation_ttl, std::time::Duration::from_secs(120));
     assert_eq!(cfg2.rate_limiter_config.max_evaluations, 99);
 }
+
+#[tokio::test]
+async fn hydrate_blocks_from_pds_paginates_and_tracks_real_rkeys() {
+    use skybase::ingest::{CommitOperation, JetstreamCommit};
+    use skybase::repo::PdsRepoClient;
+    use wiremock::matchers::query_param;
+
+    let pds_server = MockServer::start().await;
+    let protected = "did:plc:alice";
+
+    // Page 1 returns 2 valid blocks + 1 malformed record missing subject + cursor.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.listRecords"))
+        .and(query_param("collection", "app.bsky.graph.block"))
+        .and(query_param("cursor", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "records": [{
+                "uri": "at://did:plc:alice/app.bsky.graph.block/3blk_p2",
+                "cid": "bafyp2",
+                "value": { "subject": "did:plc:blocked_2" }
+            }],
+            "cursor": null
+        })))
+        .mount(&pds_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.listRecords"))
+        .and(query_param("collection", "app.bsky.graph.block"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "records": [
+                {
+                    "uri": "at://did:plc:alice/app.bsky.graph.block/3blk_p1",
+                    "cid": "bafyp1",
+                    "value": { "subject": "did:plc:blocked_1" }
+                },
+                {
+                    "uri": "at://did:plc:alice/app.bsky.graph.block/3blk_bad",
+                    "cid": "bafybad",
+                    "value": {}
+                }
+            ],
+            "cursor": "page2"
+        })))
+        .mount(&pds_server)
+        .await;
+
+    let pds_client = Arc::new(
+        PdsRepoClient::from_credentials(pds_server.uri(), protected, "mock_token")
+            .unwrap()
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true)),
+    );
+    let config = SkybouncerConfig::new([protected], RuleRubric::default()).with_dry_run(true);
+    let engine = SkybouncerEngine::builder(config)
+        .with_pds_client(pds_client)
+        .with_classifier(Arc::new(MockClassifier::new(Verdict::permitted("ok"))))
+        .build()
+        .expect("engine build");
+
+    let count = engine
+        .hydrate_blocks_from_pds(protected)
+        .await
+        .expect("hydrate blocks");
+    assert_eq!(count, 2);
+    assert!(engine.is_blocking(protected, "did:plc:blocked_1"));
+    assert!(engine.is_blocking(protected, "did:plc:blocked_2"));
+
+    // Deleting the hydrated rkey via Jetstream removes the block immediately.
+    let unblock = JetstreamCommit {
+        did: protected.to_string(),
+        time_us: 1_720_000_000_000_000,
+        collection: "app.bsky.graph.block".to_string(),
+        rkey: "3blk_p1".to_string(),
+        operation: CommitOperation::Delete,
+        cid: None,
+        record: None,
+    };
+    engine.process_commit(&unblock).await.expect("unblock");
+    assert!(!engine.is_blocking(protected, "did:plc:blocked_1"));
+    assert!(engine.is_blocking(protected, "did:plc:blocked_2"));
+
+    // Also cover `hydrate_blocks` convenience helper.
+    assert_eq!(engine.hydrate_blocks(protected, ["did:plc:blocked_3"]), 1);
+    assert!(engine.is_blocking(protected, "did:plc:blocked_3"));
+}

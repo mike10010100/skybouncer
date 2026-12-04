@@ -63,6 +63,7 @@ pub async fn run_cli_status(args: &[String]) -> Result<(), SkybouncerError> {
 
     let s = &status.stats;
     let total_bypassed = s.gate_bypassed_self
+        + s.gate_bypassed_blocked
         + s.gate_bypassed_followed
         + s.gate_bypassed_follower
         + s.gate_bypassed_allowlist;
@@ -118,6 +119,10 @@ pub async fn run_cli_status(args: &[String]) -> Result<(), SkybouncerError> {
     println!(
         "  Gate Bypassed (Self):       {}",
         cli::format_number(s.gate_bypassed_self)
+    );
+    println!(
+        "  Gate Bypassed (Blocked):    {}",
+        cli::format_number(s.gate_bypassed_blocked)
     );
     println!(
         "  Gate Bypassed (Followed):   {}",

@@ -15,6 +15,42 @@
 use parking_lot::RwLock;
 use skybase::ingest::{CommitOperation, JetstreamCommit};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// Default TTL for caching accounts discovered as blocked via a subscribed block list
+/// (`blockingByList` from `app.bsky.graph.getRelationships`).
+///
+/// Kept short enough that unsubscribing from a third-party block list or removing an entry
+/// from a moderation list takes effect promptly without subscribing to global listitem traffic.
+pub const DEFAULT_LIST_BLOCK_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Maximum cached list-block entries retained per protected user to bound memory usage.
+const MAX_LIST_BLOCK_CACHE_ENTRIES_PER_USER: usize = 4096;
+
+/// Synchronization event result emitted when processing `app.bsky.graph.block` Jetstream commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockSyncEvent {
+    /// A protected user created or updated a direct block record.
+    BlockAdded {
+        /// Protected user DID.
+        protected_did: String,
+        /// Record key (`rkey`) of the block record.
+        rkey: String,
+        /// Blocked account DID.
+        blocked_did: String,
+    },
+    /// A protected user removed a direct block record via a delete commit.
+    BlockRemoved {
+        /// Protected user DID.
+        protected_did: String,
+        /// Record key (`rkey`) of the deleted block record.
+        rkey: String,
+        /// Unblocked account DID that was removed.
+        blocked_did: String,
+    },
+    /// Commit was ignored (unrelated collection, untracked DID, or missing payload/rkey).
+    Ignored,
+}
 
 /// Synchronization event result emitted when processing Jetstream commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +226,18 @@ struct FollowGraphInner {
     /// (the followed `subject` is omitted), so this index resolves the protected user
     /// and enables O(1) removal of an incoming follower without network calls.
     incoming_rkey_index: HashMap<String, HashMap<String, String>>,
+
+    /// Maps `protected_did` -> Set of directly blocked `subject_did`s (`app.bsky.graph.block`).
+    /// Used for O(1) sub-microsecond containment checks.
+    blocks: HashMap<String, HashSet<String>>,
+
+    /// Reverse index mapping: `protected_did` -> (`rkey` -> `blocked_did`).
+    /// Enables O(1) removal of direct blocks when processing `CommitOperation::Delete`.
+    rkey_to_blocked: HashMap<String, HashMap<String, String>>,
+
+    /// TTL-bounded cache mapping `protected_did` -> (`blocked_did` -> `cached_at`) for accounts
+    /// blocked via a subscribed block list (`blockingByList`) or without a tracked block `rkey`.
+    list_blocks: HashMap<String, HashMap<String, Instant>>,
 }
 
 /// Thread-safe in-memory follow graph tracking accounts followed by protected users.
@@ -744,12 +792,358 @@ impl FollowGraph {
         guard.follows.is_empty()
     }
 
-    /// Clears all follow relationships and reverse indexes.
+    /// Sub-microsecond query checking if `protected_did` is blocking `candidate_did`
+    /// (either via a direct `app.bsky.graph.block` record or a non-expired cached block-list hit).
+    ///
+    /// Acquires a shared read lock from [`parking_lot::RwLock`] with zero heap allocations
+    /// and uses clock-warp-safe `saturating_duration_since` for list-block TTL expiry.
+    ///
+    /// # Arguments
+    /// * `protected_did` - DID of the protected user.
+    /// * `candidate_did` - DID of the interaction author.
+    #[must_use]
+    pub fn is_blocking(&self, protected_did: &str, candidate_did: &str) -> bool {
+        let guard = self.inner.read();
+        if guard
+            .blocks
+            .get(protected_did)
+            .is_some_and(|set| set.contains(candidate_did))
+        {
+            return true;
+        }
+        guard
+            .list_blocks
+            .get(protected_did)
+            .and_then(|map| map.get(candidate_did))
+            .is_some_and(|cached_at| {
+                Instant::now().saturating_duration_since(*cached_at) < DEFAULT_LIST_BLOCK_CACHE_TTL
+            })
+    }
+
+    /// Sub-microsecond query checking whether `protected_did` holds a direct
+    /// `app.bsky.graph.block` record targeting `candidate_did`.
+    #[must_use]
+    pub fn is_directly_blocking(&self, protected_did: &str, candidate_did: &str) -> bool {
+        let guard = self.inner.read();
+        guard
+            .blocks
+            .get(protected_did)
+            .is_some_and(|set| set.contains(candidate_did))
+    }
+
+    /// Inserts a direct block relationship with its repository record key (`rkey`).
+    ///
+    /// Updates both the direct lookup set and the reverse `rkey -> blocked_did` index.
+    /// Empty arguments are ignored.
+    pub fn add_block(
+        &self,
+        protected_did: impl Into<String>,
+        rkey: impl Into<String>,
+        blocked_did: impl Into<String>,
+    ) {
+        let p_did = protected_did.into();
+        let rk = rkey.into();
+        let b_did = blocked_did.into();
+        if p_did.is_empty() || rk.is_empty() || b_did.is_empty() {
+            return;
+        }
+
+        let mut guard = self.inner.write();
+        if let Some(user_rkeys) = guard.rkey_to_blocked.get_mut(&p_did) {
+            if let Some(old_blocked) = user_rkeys.insert(rk, b_did.clone()) {
+                if old_blocked != b_did {
+                    let still_referenced = user_rkeys.values().any(|v| v == &old_blocked);
+                    if !still_referenced {
+                        if let Some(set) = guard.blocks.get_mut(&p_did) {
+                            set.remove(&old_blocked);
+                            if set.is_empty() {
+                                guard.blocks.remove(&p_did);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut user_rkeys = HashMap::new();
+            user_rkeys.insert(rk, b_did.clone());
+            guard.rkey_to_blocked.insert(p_did.clone(), user_rkeys);
+        }
+
+        guard.blocks.entry(p_did).or_default().insert(b_did);
+    }
+
+    /// Removes a direct block relationship using its repository record key (`rkey`).
+    ///
+    /// Uses the reverse `(protected_did, rkey)` index to resolve `blocked_did` and prunes
+    /// it from the active block set when no other `rkey` still references it.
+    ///
+    /// Returns `Some(blocked_did)` if the block existed and was removed, or `None`.
+    pub fn remove_block_by_rkey(&self, protected_did: &str, rkey: &str) -> Option<String> {
+        let mut guard = self.inner.write();
+        let (blocked_did, still_referenced) = {
+            let user_rkeys = guard.rkey_to_blocked.get_mut(protected_did)?;
+            let blocked_did = user_rkeys.remove(rkey)?;
+            let still_referenced = user_rkeys.values().any(|v| v == &blocked_did);
+            if user_rkeys.is_empty() {
+                guard.rkey_to_blocked.remove(protected_did);
+            }
+            (blocked_did, still_referenced)
+        };
+        if !still_referenced {
+            if let Some(set) = guard.blocks.get_mut(protected_did) {
+                set.remove(&blocked_did);
+                if set.is_empty() {
+                    guard.blocks.remove(protected_did);
+                }
+            }
+        }
+        Some(blocked_did)
+    }
+
+    /// Removes a direct block relationship by target DID and prunes any reverse index entries.
+    ///
+    /// Returns `true` if the block was present and removed.
+    pub fn remove_block_by_did(&self, protected_did: &str, blocked_did: &str) -> bool {
+        let mut guard = self.inner.write();
+        let removed = if let Some(set) = guard.blocks.get_mut(protected_did) {
+            let hit = set.remove(blocked_did);
+            if set.is_empty() {
+                guard.blocks.remove(protected_did);
+            }
+            hit
+        } else {
+            false
+        };
+        if removed {
+            if let Some(user_rkeys) = guard.rkey_to_blocked.get_mut(protected_did) {
+                user_rkeys.retain(|_, v| v != blocked_did);
+                if user_rkeys.is_empty() {
+                    guard.rkey_to_blocked.remove(protected_did);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Caches a TTL-bounded block-list match (`blockingByList`) for `(protected_did, blocked_did)`.
+    pub fn cache_list_block(
+        &self,
+        protected_did: impl Into<String>,
+        blocked_did: impl Into<String>,
+    ) {
+        let p_did = protected_did.into();
+        let b_did = blocked_did.into();
+        if p_did.is_empty() || b_did.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.write();
+        let map = guard.list_blocks.entry(p_did).or_default();
+        if map.len() >= MAX_LIST_BLOCK_CACHE_ENTRIES_PER_USER && !map.contains_key(&b_did) {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < DEFAULT_LIST_BLOCK_CACHE_TTL);
+            if map.len() >= MAX_LIST_BLOCK_CACHE_ENTRIES_PER_USER {
+                map.clear();
+            }
+        }
+        map.insert(b_did, now);
+    }
+
+    /// Removes a cached block-list match for `(protected_did, blocked_did)` (e.g. after pardon).
+    ///
+    /// Returns `true` if a cached list-block entry existed and was removed.
+    pub fn remove_list_block(&self, protected_did: &str, blocked_did: &str) -> bool {
+        let mut guard = self.inner.write();
+        let Some(map) = guard.list_blocks.get_mut(protected_did) else {
+            return false;
+        };
+        let removed = map.remove(blocked_did).is_some();
+        if map.is_empty() {
+            guard.list_blocks.remove(protected_did);
+        }
+        removed
+    }
+
+    /// Prunes expired TTL-bounded list-block cache entries across all protected users.
+    ///
+    /// Returns the number of expired entries removed.
+    pub fn prune_expired_list_blocks(&self) -> usize {
+        let now = Instant::now();
+        let mut guard = self.inner.write();
+        let mut removed = 0usize;
+        guard.list_blocks.retain(|_, map| {
+            let before = map.len();
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < DEFAULT_LIST_BLOCK_CACHE_TTL);
+            removed = removed.saturating_add(before.saturating_sub(map.len()));
+            !map.is_empty()
+        });
+        removed
+    }
+
+    /// Backdates a cached list-block entry for deterministic TTL expiration testing.
+    #[cfg(test)]
+    pub(crate) fn set_list_block_age_for_test(
+        &self,
+        protected_did: &str,
+        blocked_did: &str,
+        age: Duration,
+    ) {
+        if let Some(ts) = self
+            .inner
+            .write()
+            .list_blocks
+            .get_mut(protected_did)
+            .and_then(|map| map.get_mut(blocked_did))
+        {
+            if let Some(earlier) = Instant::now().checked_sub(age) {
+                *ts = earlier;
+            }
+        }
+    }
+
+    /// Hydrates a batch of direct `app.bsky.graph.block` records `(rkey, blocked_did)` under a single write lock.
+    ///
+    /// Returns the number of hydrated block records.
+    pub fn hydrate_block_batch<I>(&self, protected_did: impl Into<String>, records: I) -> usize
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let p_did = protected_did.into();
+        if p_did.is_empty() {
+            return 0;
+        }
+        let mut iter = records.into_iter().peekable();
+        if iter.peek().is_none() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut guard = self.inner.write();
+        let FollowGraphInner {
+            ref mut blocks,
+            ref mut rkey_to_blocked,
+            ..
+        } = *guard;
+
+        let blocks_set = blocks.entry(p_did.clone()).or_default();
+        let rkeys_map = rkey_to_blocked.entry(p_did.clone()).or_default();
+
+        for (rkey, blocked_did) in iter {
+            if rkey.is_empty() || blocked_did.is_empty() {
+                continue;
+            }
+            blocks_set.insert(blocked_did.clone());
+            rkeys_map.insert(rkey, blocked_did);
+            count += 1;
+        }
+        if blocks_set.is_empty() {
+            blocks.remove(&p_did);
+        }
+        if rkeys_map.is_empty() {
+            rkey_to_blocked.remove(&p_did);
+        }
+        count
+    }
+
+    /// Pre-seeds directly blocked DIDs when repository rkeys are not known (e.g. for hermetic testing).
+    ///
+    /// Generates deterministic synthetic rkeys (`seed_block_{did}`).
+    /// Returns the number of pre-seeded blocked accounts.
+    pub fn hydrate_blocked_dids<I, S>(&self, protected_did: impl Into<String>, dids: I) -> usize
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let p_did = protected_did.into();
+        let records = dids.into_iter().filter_map(|d| {
+            let did = d.into();
+            (!did.is_empty()).then(|| (format!("seed_block_{did}"), did))
+        });
+        self.hydrate_block_batch(p_did, records)
+    }
+
+    /// Returns the number of directly blocked accounts tracked for a protected user.
+    #[must_use]
+    pub fn block_count(&self, protected_did: &str) -> usize {
+        let guard = self.inner.read();
+        guard.blocks.get(protected_did).map_or(0, HashSet::len)
+    }
+
+    /// Synchronizes the direct block set from a Jetstream `app.bsky.graph.block` commit in real time.
+    ///
+    /// Only commits authored by a protected DID are tracked. [`CommitOperation::Create`] and
+    /// [`CommitOperation::Update`] parse `record.subject` and record `(rkey, subject)`;
+    /// [`CommitOperation::Delete`] resolves the unblocked DID via the reverse `rkey` index.
+    pub fn handle_block_commit(
+        &self,
+        commit: &JetstreamCommit,
+        protected_dids: &HashSet<String>,
+    ) -> BlockSyncEvent {
+        if commit.collection != "app.bsky.graph.block" || !protected_dids.contains(&commit.did) {
+            return BlockSyncEvent::Ignored;
+        }
+
+        let subject_did = commit
+            .record
+            .as_ref()
+            .and_then(|r| r.get("subject"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match commit.operation {
+            CommitOperation::Create | CommitOperation::Update => match subject_did {
+                Some(subject) if !commit.rkey.is_empty() => {
+                    self.add_block(&commit.did, &commit.rkey, subject);
+                    BlockSyncEvent::BlockAdded {
+                        protected_did: commit.did.clone(),
+                        rkey: commit.rkey.clone(),
+                        blocked_did: subject.to_string(),
+                    }
+                }
+                _ => {
+                    tracing::warn!(
+                        did = %commit.did,
+                        rkey = %commit.rkey,
+                        "Missing or invalid 'subject' or rkey in block commit record"
+                    );
+                    BlockSyncEvent::Ignored
+                }
+            },
+            CommitOperation::Delete => {
+                let removed = self.remove_block_by_rkey(&commit.did, &commit.rkey);
+                let removed = removed.or_else(|| {
+                    subject_did.and_then(|subject| {
+                        self.remove_block_by_did(&commit.did, subject)
+                            .then(|| subject.to_string())
+                    })
+                });
+                match removed {
+                    Some(blocked_did) => BlockSyncEvent::BlockRemoved {
+                        protected_did: commit.did.clone(),
+                        rkey: commit.rkey.clone(),
+                        blocked_did,
+                    },
+                    None => {
+                        tracing::debug!(
+                            did = %commit.did,
+                            rkey = %commit.rkey,
+                            "Delete block commit for untracked rkey"
+                        );
+                        BlockSyncEvent::Ignored
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clears all follow relationships, block relationships, and reverse indexes.
     pub fn clear(&self) {
         let mut guard = self.inner.write();
         guard.follows.clear();
         guard.rkey_to_followed.clear();
         guard.followers.clear();
         guard.incoming_rkey_index.clear();
+        guard.blocks.clear();
+        guard.rkey_to_blocked.clear();
+        guard.list_blocks.clear();
     }
 }

@@ -187,6 +187,11 @@ pub async fn get_prometheus_metrics(State(state): State<ApiState>, headers: Head
     );
     let _ = writeln!(
         out,
+        "skybouncer_gate_bypassed_total{{reason=\"blocked\"}} {}",
+        stats.gate_bypassed_blocked
+    );
+    let _ = writeln!(
+        out,
         "skybouncer_gate_bypassed_total{{reason=\"followed\"}} {}",
         stats.gate_bypassed_followed
     );

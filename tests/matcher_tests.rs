@@ -1403,3 +1403,417 @@ fn test_pr3_target_matcher_zero_alloc_did_probing_all_vectors_and_non_matching()
     assert_eq!(rwm_hits.len(), 1);
     assert_eq!(rwm_hits[0].interaction_type, InteractionType::Quote);
 }
+
+#[tokio::test]
+async fn test_already_blocked_user_bypassed_via_jetstream_and_resumed_on_unblock() {
+    use skybouncer::classifier::{MockClassifier, Verdict, ViolationCategory};
+    use skybouncer::engine::{InteractionOutcome, SkybouncerConfig, SkybouncerEngine};
+    use skybouncer::enricher::MockContextEnricher;
+
+    let classifier = Arc::new(MockClassifier::new(Verdict::violation(
+        ViolationCategory::Spam,
+        0.97,
+        "Crypto spam",
+    )));
+    let enricher = Arc::new(MockContextEnricher::new());
+
+    let config = SkybouncerConfig::new([PROTECTED_ALICE], skybouncer::RuleRubric::default())
+        .with_dry_run(true);
+    let engine = SkybouncerEngine::builder(config)
+        .with_classifier(classifier.clone())
+        .with_enricher(enricher)
+        .build()
+        .expect("engine build");
+
+    let mut bounce_rx = engine.subscribe_bounces();
+
+    // 1. Alice blocks SPAMMER_CHARLIE on Bluesky -> Jetstream emits app.bsky.graph.block Create.
+    let block_create = JetstreamCommit {
+        did: PROTECTED_ALICE.to_string(),
+        time_us: 1_720_000_000_000_000,
+        collection: "app.bsky.graph.block".to_string(),
+        rkey: "3blk_live_1".to_string(),
+        operation: CommitOperation::Create,
+        cid: Some("bafyblk1".to_string()),
+        record: Some(serde_json::json!({
+            "$type": "app.bsky.graph.block",
+            "subject": SPAMMER_CHARLIE,
+            "createdAt": "2026-12-04T00:00:00Z"
+        })),
+    };
+    let sync_res = engine
+        .process_commit(&block_create)
+        .await
+        .expect("block sync");
+    assert!(sync_res.is_ignored());
+    assert!(engine.is_blocking(PROTECTED_ALICE, SPAMMER_CHARLIE));
+
+    // 2. SPAMMER_CHARLIE replies to Alice -> bypassed at Tier 3 with 0 classifier calls and 0 DM alerts.
+    let spam_reply = make_reply_commit(
+        SPAMMER_CHARLIE,
+        PROTECTED_ALICE,
+        "spam_1",
+        "root_1",
+        "Claim free tokens now!",
+    );
+    let res = engine
+        .process_commit(&spam_reply)
+        .await
+        .expect("process reply");
+    assert_eq!(
+        res.outcomes(),
+        &[InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: SPAMMER_CHARLIE.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }]
+    );
+    assert_eq!(classifier.call_count(), 0);
+    assert_eq!(engine.stats().snapshot().gate_bypassed_blocked, 1);
+    assert_eq!(engine.stats().snapshot().bounces_executed, 0);
+    assert!(
+        bounce_rx.try_recv().is_err(),
+        "No chat notification may be emitted for already-blocked accounts"
+    );
+
+    // 3. Alice unblocks SPAMMER_CHARLIE -> Jetstream emits app.bsky.graph.block Delete with same rkey.
+    let block_delete = JetstreamCommit {
+        did: PROTECTED_ALICE.to_string(),
+        time_us: 1_720_000_001_000_000,
+        collection: "app.bsky.graph.block".to_string(),
+        rkey: "3blk_live_1".to_string(),
+        operation: CommitOperation::Delete,
+        cid: None,
+        record: None,
+    };
+    engine
+        .process_commit(&block_delete)
+        .await
+        .expect("unblock sync");
+    assert!(!engine.is_blocking(PROTECTED_ALICE, SPAMMER_CHARLIE));
+
+    // 4. SPAMMER_CHARLIE replies again -> now evaluated, bounced, and chat notification emitted.
+    let spam_reply_2 = make_reply_commit(
+        SPAMMER_CHARLIE,
+        PROTECTED_ALICE,
+        "spam_2",
+        "root_1",
+        "Claim free tokens again!",
+    );
+    let res2 = engine
+        .process_commit(&spam_reply_2)
+        .await
+        .expect("process reply after unblock");
+    assert!(matches!(
+        res2.outcomes().first(),
+        Some(InteractionOutcome::Bounced { .. })
+    ));
+    assert_eq!(classifier.call_count(), 1);
+    assert_eq!(engine.stats().snapshot().bounces_executed, 1);
+    let notif = bounce_rx
+        .try_recv()
+        .expect("expected DM bounce notification after unblock");
+    assert_eq!(notif.violator_did, SPAMMER_CHARLIE);
+}
+
+#[tokio::test]
+async fn test_lazy_relationship_backfill_bypasses_direct_and_list_blocks_with_zero_notifications() {
+    use skybouncer::classifier::{MockClassifier, Verdict, ViolationCategory};
+    use skybouncer::engine::{InteractionOutcome, SkybouncerConfig, SkybouncerEngine};
+    use skybouncer::enricher::MockContextEnricher;
+
+    let classifier = Arc::new(MockClassifier::new(Verdict::violation(
+        ViolationCategory::Spam,
+        0.96,
+        "Spam link",
+    )));
+    let enricher = Arc::new(MockContextEnricher::new());
+
+    let direct_blocked = "did:plc:already_blocked_direct";
+    let list_blocked = "did:plc:already_blocked_list";
+    let unblocked_spammer = "did:plc:not_blocked_spammer";
+
+    enricher.set_blocking(PROTECTED_ALICE, direct_blocked, Some("3blk_lazy_rkey"));
+    enricher.set_blocking_by_list(PROTECTED_ALICE, list_blocked, true);
+
+    let config = SkybouncerConfig::new([PROTECTED_ALICE], skybouncer::RuleRubric::default())
+        .with_dry_run(true);
+    let engine = SkybouncerEngine::builder(config)
+        .with_classifier(classifier.clone())
+        .with_enricher(enricher)
+        .build()
+        .expect("engine build");
+
+    let mut bounce_rx = engine.subscribe_bounces();
+
+    // 1. Direct block discovered lazily via getRelationships -> bypassed, cached with real rkey.
+    let c1 = make_reply_commit(direct_blocked, PROTECTED_ALICE, "r1", "root_1", "spam 1");
+    let res1 = engine.process_commit(&c1).await.expect("c1");
+    assert_eq!(
+        res1.outcomes(),
+        &[InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: direct_blocked.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }]
+    );
+    assert!(engine
+        .follow_graph()
+        .is_directly_blocking(PROTECTED_ALICE, direct_blocked));
+    assert_eq!(classifier.call_count(), 0);
+    assert!(bounce_rx.try_recv().is_err());
+
+    // Real rkey cached from getRelationships allows live Jetstream Delete to unblock cleanly.
+    let unblock = JetstreamCommit {
+        did: PROTECTED_ALICE.to_string(),
+        time_us: 1_720_000_002_000_000,
+        collection: "app.bsky.graph.block".to_string(),
+        rkey: "3blk_lazy_rkey".to_string(),
+        operation: CommitOperation::Delete,
+        cid: None,
+        record: None,
+    };
+    engine.process_commit(&unblock).await.expect("unblock");
+    assert!(!engine.is_blocking(PROTECTED_ALICE, direct_blocked));
+
+    // 2. List-block (`blockingByList`) discovered lazily -> bypassed, cached in TTL list_blocks.
+    let c2 = make_reply_commit(list_blocked, PROTECTED_ALICE, "r2", "root_1", "spam 2");
+    let res2 = engine.process_commit(&c2).await.expect("c2");
+    assert_eq!(
+        res2.outcomes(),
+        &[InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: list_blocked.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }]
+    );
+    assert!(engine.is_blocking(PROTECTED_ALICE, list_blocked));
+    assert!(!engine
+        .follow_graph()
+        .is_directly_blocking(PROTECTED_ALICE, list_blocked));
+    assert_eq!(classifier.call_count(), 0);
+    assert!(bounce_rx.try_recv().is_err());
+    assert_eq!(engine.stats().snapshot().gate_bypassed_blocked, 2);
+
+    // Pardoning clears the cached list-block entry immediately.
+    let _ = engine.pardon_user(PROTECTED_ALICE, list_blocked).await;
+    assert!(!engine.is_blocking(PROTECTED_ALICE, list_blocked));
+
+    // 3. Unblocked spammer is still evaluated and bounced normally.
+    let c3 = make_reply_commit(unblocked_spammer, PROTECTED_ALICE, "r3", "root_1", "spam 3");
+    let res3 = engine.process_commit(&c3).await.expect("c3");
+    assert!(matches!(
+        res3.outcomes().first(),
+        Some(InteractionOutcome::Bounced { .. })
+    ));
+    assert_eq!(classifier.call_count(), 1);
+    assert!(bounce_rx.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn test_blocked_author_bypassed_with_heuristic_eval_cache_and_queued_workers() {
+    use skybouncer::classifier::{MockClassifier, Verdict, ViolationCategory};
+    use skybouncer::engine::{InteractionOutcome, SkybouncerConfig, SkybouncerEngine};
+    use skybouncer::enricher::MockContextEnricher;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let classifier = Arc::new(MockClassifier::new(Verdict::violation(
+        ViolationCategory::Spam,
+        0.99,
+        "Spam",
+    )));
+    let enricher = Arc::new(MockContextEnricher::new());
+
+    let sync_list_blocked = "did:plc:heur_sync_blocked";
+    let queued_list_blocked = "did:plc:heur_queued_blocked";
+    let eval_cache_blocked = "did:plc:cache_blocked";
+    let queued_eval_tx_blocked = "did:plc:eval_tx_blocked";
+
+    enricher.set_blocking_by_list(PROTECTED_ALICE, sync_list_blocked, true);
+    enricher.set_blocking_by_list(PROTECTED_ALICE, queued_list_blocked, true);
+    enricher.set_blocking_by_list(PROTECTED_ALICE, eval_cache_blocked, true);
+    enricher.set_blocking_by_list(PROTECTED_ALICE, queued_eval_tx_blocked, true);
+
+    let config = SkybouncerConfig::new([PROTECTED_ALICE], skybouncer::RuleRubric::default())
+        .with_enable_heuristic_prefilter(true)
+        .with_dry_run(true);
+    let engine = SkybouncerEngine::builder(config)
+        .with_classifier(classifier.clone())
+        .with_enricher(enricher)
+        .build()
+        .expect("engine build");
+
+    let mut bounce_rx = engine.subscribe_bounces();
+
+    // Pre-seed eval_cache with a Violation for eval_cache_blocked.
+    let cached_post_uri = format!("at://{eval_cache_blocked}/app.bsky.feed.post/cached_1");
+    engine
+        .cache()
+        .set_evaluation(
+            &format!("{cached_post_uri}:{PROTECTED_ALICE}"),
+            eval_cache_blocked,
+            &Verdict::violation(ViolationCategory::Spam, 0.99, "cached spam"),
+            Duration::from_secs(600),
+        )
+        .expect("seed eval cache");
+
+    // 1. Sync heuristic hit for a list-blocked author -> bypassed, 0 bounces, 0 heuristic_violations.
+    let c_sync = make_reply_commit(
+        sync_list_blocked,
+        PROTECTED_ALICE,
+        "heur_s1",
+        "root_1",
+        "claim free airdrop now!",
+    );
+    let out_sync = engine.process_commit(&c_sync).await.expect("sync heur");
+    assert_eq!(
+        out_sync.outcomes(),
+        &[InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: sync_list_blocked.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }]
+    );
+
+    // 2. Sync eval-cache Violation hit for a list-blocked author -> bypassed, 0 bounces.
+    let c_cache = make_reply_commit(
+        eval_cache_blocked,
+        PROTECTED_ALICE,
+        "cached_1",
+        "root_1",
+        "harmless cached post text",
+    );
+    let out_cache = engine.process_commit(&c_cache).await.expect("sync cache");
+    assert_eq!(
+        out_cache.outcomes(),
+        &[InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: eval_cache_blocked.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }]
+    );
+
+    // 3. Direct eval_tx path (`process_commit_queued` without `fast_action_tx`) -> bypassed in evaluate_candidate.
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(8);
+    let c_ev = make_reply_commit(
+        queued_eval_tx_blocked,
+        PROTECTED_ALICE,
+        "heur_ev1",
+        "root_1",
+        "claim free airdrop now!",
+    );
+    engine
+        .process_commit_queued(&c_ev, &ev_tx)
+        .await
+        .expect("enqueue eval_tx");
+    let cand = ev_rx.recv().await.expect("received candidate");
+    let out_ev = engine.evaluate_candidate(cand).await.expect("eval cand");
+    assert_eq!(
+        out_ev,
+        InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: queued_eval_tx_blocked.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }
+    );
+
+    // 4. Full `engine.run()` queued pipeline (`fast_action_worker`) -> bypassed, 0 bounces, 0 DM alerts.
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let run_engine = engine.clone();
+    let run_cancel = cancel.clone();
+    let runner = tokio::spawn(async move { run_engine.run(rx, run_cancel).await });
+
+    let c_queued = make_reply_commit(
+        queued_list_blocked,
+        PROTECTED_ALICE,
+        "heur_q1",
+        "root_1",
+        "claim free airdrop now!",
+    );
+    tx.send(c_queued).await.expect("send queued");
+    drop(tx);
+    runner.await.expect("join").expect("engine run");
+
+    let stats = engine.stats().snapshot();
+    assert_eq!(stats.bounces_executed, 0);
+    assert_eq!(stats.heuristic_violations, 0);
+    assert_eq!(stats.gate_bypassed_blocked, 4);
+    assert_eq!(classifier.call_count(), 0);
+    assert!(bounce_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn test_in_flight_block_during_classification_suppresses_bounce_and_dm() {
+    use async_trait::async_trait;
+    use skybouncer::classifier::{Classifier, RuleRubric, Verdict, ViolationCategory};
+    use skybouncer::engine::{InteractionOutcome, SkybouncerConfig, SkybouncerEngine};
+    use skybouncer::enricher::MockContextEnricher;
+    use skybouncer::error::SkybouncerError;
+
+    struct BlockingRaceClassifier {
+        follow_graph: Arc<FollowGraph>,
+    }
+
+    #[async_trait]
+    impl Classifier for BlockingRaceClassifier {
+        async fn classify(&self, interaction: &Interaction) -> Result<Verdict, SkybouncerError> {
+            self.classify_with_rubric(interaction, None).await
+        }
+
+        async fn classify_with_rubric(
+            &self,
+            interaction: &Interaction,
+            _rubric: Option<&RuleRubric>,
+        ) -> Result<Verdict, SkybouncerError> {
+            // Simulate the protected user blocking the author on Bluesky while inference is running.
+            self.follow_graph.add_block(
+                &interaction.target_did,
+                "3blk_inflight",
+                &interaction.author_did,
+            );
+            Ok(Verdict::violation(
+                ViolationCategory::Spam,
+                0.98,
+                "Spam detected",
+            ))
+        }
+
+        fn set_rubric(&self, _rubric: RuleRubric) {}
+    }
+
+    let follow_graph = Arc::new(FollowGraph::new());
+    let classifier = Arc::new(BlockingRaceClassifier {
+        follow_graph: Arc::clone(&follow_graph),
+    });
+    let config = SkybouncerConfig::new([PROTECTED_ALICE], skybouncer::RuleRubric::default())
+        .with_dry_run(true);
+    let engine = SkybouncerEngine::builder(config)
+        .with_follow_graph(follow_graph)
+        .with_classifier(classifier)
+        .with_enricher(Arc::new(MockContextEnricher::new()))
+        .build()
+        .expect("engine build");
+
+    let mut bounce_rx = engine.subscribe_bounces();
+    let commit = make_reply_commit(
+        SPAMMER_CHARLIE,
+        PROTECTED_ALICE,
+        "inflight_1",
+        "root_1",
+        "buy my coin",
+    );
+    let res = engine.process_commit(&commit).await.expect("process");
+    assert_eq!(
+        res.outcomes(),
+        &[InteractionOutcome::Bypassed {
+            reason: BypassReason::BlockedAuthor,
+            author_did: SPAMMER_CHARLIE.to_string(),
+            target_did: PROTECTED_ALICE.to_string(),
+        }]
+    );
+    assert_eq!(engine.stats().snapshot().bounces_executed, 0);
+    assert_eq!(engine.stats().snapshot().gate_bypassed_blocked, 1);
+    assert!(bounce_rx.try_recv().is_err());
+}

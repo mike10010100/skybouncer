@@ -113,12 +113,16 @@ impl SkybouncerEngine {
         protected_did: &str,
         subject_did: &str,
     ) -> Result<bool, SkybouncerError> {
-        self.with_pds_client_401_retry(protected_did, |pds_client| async move {
-            self.modlist_manager
-                .pardon_user(&pds_client, protected_did, subject_did)
-                .await
-        })
-        .await
+        let pardoned = self
+            .with_pds_client_401_retry(protected_did, |pds_client| async move {
+                self.modlist_manager
+                    .pardon_user(&pds_client, protected_did, subject_did)
+                    .await
+            })
+            .await?;
+        self.follow_graph
+            .remove_list_block(protected_did, subject_did);
+        Ok(pardoned)
     }
 
     /// Upgrades a temporary bounce for `(protected_did, subject_did)` to permanent

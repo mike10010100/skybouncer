@@ -362,6 +362,7 @@ async function fetchStatus() {
       bypassedEl.innerText = (
         data.stats.gate_bypassed_followed +
         data.stats.gate_bypassed_self +
+        (data.stats.gate_bypassed_blocked || 0) +
         (data.stats.gate_bypassed_follower || 0) +
         (data.stats.gate_bypassed_allowlist || 0)
       ).toLocaleString();

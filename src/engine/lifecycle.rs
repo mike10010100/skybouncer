@@ -449,6 +449,7 @@ impl SkybouncerEngine {
 
                     self.rate_limiter.prune_stale();
                     self.prune_handle_cache();
+                    self.follow_graph.prune_expired_list_blocks();
 
                     if cancel.is_cancelled() {
                         break;
