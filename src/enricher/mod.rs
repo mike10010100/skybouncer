@@ -783,6 +783,30 @@ impl EnrichedContext {
     }
 }
 
+/// Live social-graph relationship between a protected target account and an interaction author
+/// returned by `app.bsky.graph.getRelationships`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActorRelationship {
+    /// Whether `target_did` follows `candidate_did` (`following`).
+    pub target_follows_candidate: bool,
+    /// Whether `candidate_did` follows `target_did` (`followedBy`).
+    pub candidate_follows_target: bool,
+    /// Whether `target_did` directly blocks `candidate_did` (`blocking`).
+    pub target_blocks_candidate: bool,
+    /// Record key (`rkey`) of `target_did`'s direct `app.bsky.graph.block` record, when available.
+    pub block_rkey: Option<String>,
+    /// Whether `target_did` blocks `candidate_did` via a subscribed moderation/block list (`blockingByList`).
+    pub target_blocks_candidate_by_list: bool,
+}
+
+impl ActorRelationship {
+    /// Returns `true` if `target_did` is blocking `candidate_did` directly or via a block list.
+    #[must_use]
+    pub const fn is_blocked_by_target(&self) -> bool {
+        self.target_blocks_candidate || self.target_blocks_candidate_by_list
+    }
+}
+
 /// Asynchronous trait for enriching interaction candidates before classification.
 #[async_trait]
 pub trait ContextEnricher: Send + Sync {
@@ -820,6 +844,25 @@ pub trait ContextEnricher: Send + Sync {
     /// and bypassed at zero model cost. Defaults to `(false, false)`.
     async fn check_relationship(&self, _target_did: &str, _candidate_did: &str) -> (bool, bool) {
         (false, false)
+    }
+
+    /// Queries the live follow and block relationship between `target_did` and `candidate_did` via
+    /// `app.bsky.graph.getRelationships`, returning follow edges plus direct and list-based blocks.
+    ///
+    /// Defaults to delegating to [`Self::check_relationship`] with no block flags so custom
+    /// implementations overriding only `check_relationship` remain backwards-compatible.
+    async fn check_actor_relationship(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+    ) -> ActorRelationship {
+        let (target_follows_candidate, candidate_follows_target) =
+            self.check_relationship(target_did, candidate_did).await;
+        ActorRelationship {
+            target_follows_candidate,
+            candidate_follows_target,
+            ..ActorRelationship::default()
+        }
     }
 
     /// Fetches batched engagement metadata (likes, reposts, replies, quotes, text) for up to
@@ -962,6 +1005,140 @@ mod tests {
             .await;
         assert!(!following);
         assert!(followed_by);
+    }
+
+    #[tokio::test]
+    async fn test_appview_fetch_actor_relationship_blocking_variants_and_directionality() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let noop = NoopContextEnricher;
+        assert_eq!(
+            noop.check_actor_relationship("did:plc:a", "did:plc:b")
+                .await,
+            ActorRelationship::default()
+        );
+
+        let server = MockServer::start().await;
+
+        // 1. Direct block + list block (target blocks candidate)
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.graph.getRelationships"))
+            .and(query_param("others", "did:plc:direct_and_list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "actor": "did:plc:alice",
+                "relationships": [{
+                    "did": "did:plc:direct_and_list",
+                    "blocking": "at://did:plc:alice/app.bsky.graph.block/3n3u7nohdka22",
+                    "blockingByList": "at://did:plc:alice/app.bsky.graph.list/3mwz3ilwt5m22",
+                    "$type": "app.bsky.graph.defs#relationship"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        // 2. List block only
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.graph.getRelationships"))
+            .and(query_param("others", "did:plc:list_only"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "actor": "did:plc:alice",
+                "relationships": [{
+                    "did": "did:plc:list_only",
+                    "blockingByList": "at://did:plc:curator/app.bsky.graph.list/3spamlist",
+                    "$type": "app.bsky.graph.defs#relationship"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        // 3. Reverse block only (`blockedBy` / `blockedByList`) — must NOT be treated as target blocking author
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.graph.getRelationships"))
+            .and(query_param("others", "did:plc:blocks_me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "actor": "did:plc:alice",
+                "relationships": [{
+                    "did": "did:plc:blocks_me",
+                    "blockedBy": "at://did:plc:blocks_me/app.bsky.graph.block/3rev1",
+                    "blockedByList": "at://did:plc:blocks_me/app.bsky.graph.list/3revlist",
+                    "$type": "app.bsky.graph.defs#relationship"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        // 4. notFoundActor response degrades gracefully
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.graph.getRelationships"))
+            .and(query_param("others", "did:plc:missing"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "actor": "did:plc:alice",
+                "relationships": [{
+                    "did": "did:plc:missing",
+                    "notFound": true,
+                    "$type": "app.bsky.graph.defs#notFoundActor"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let enricher = AppViewContextEnricher::with_endpoint(server.uri());
+
+        let r1 = enricher
+            .check_actor_relationship("did:plc:alice", "did:plc:direct_and_list")
+            .await;
+        assert!(r1.is_blocked_by_target());
+        assert!(r1.target_blocks_candidate);
+        assert_eq!(r1.block_rkey.as_deref(), Some("3n3u7nohdka22"));
+        assert!(r1.target_blocks_candidate_by_list);
+
+        let r2 = enricher
+            .check_actor_relationship("did:plc:alice", "did:plc:list_only")
+            .await;
+        assert!(r2.is_blocked_by_target());
+        assert!(!r2.target_blocks_candidate);
+        assert_eq!(r2.block_rkey, None);
+        assert!(r2.target_blocks_candidate_by_list);
+
+        let r3 = enricher
+            .check_actor_relationship("did:plc:alice", "did:plc:blocks_me")
+            .await;
+        assert!(!r3.is_blocked_by_target());
+        assert!(!r3.target_blocks_candidate);
+        assert!(!r3.target_blocks_candidate_by_list);
+
+        let r4 = enricher
+            .check_actor_relationship("did:plc:alice", "did:plc:missing")
+            .await;
+        assert_eq!(r4, ActorRelationship::default());
+
+        // MockContextEnricher block helpers
+        let mock = MockContextEnricher::new();
+        mock.set_blocking("did:plc:alice", "did:plc:d1", Some("rk_d1"));
+        mock.set_blocking_by_list("did:plc:alice", "did:plc:l1", true);
+        mock.set_actor_relationship(
+            "did:plc:alice",
+            "did:plc:custom",
+            ActorRelationship {
+                target_follows_candidate: true,
+                ..ActorRelationship::default()
+            },
+        );
+        let m1 = mock
+            .check_actor_relationship("did:plc:alice", "did:plc:d1")
+            .await;
+        assert!(m1.target_blocks_candidate);
+        assert_eq!(m1.block_rkey.as_deref(), Some("rk_d1"));
+        let m2 = mock
+            .check_actor_relationship("did:plc:alice", "did:plc:l1")
+            .await;
+        assert!(m2.target_blocks_candidate_by_list);
+        assert_eq!(
+            mock.check_relationship("did:plc:alice", "did:plc:custom")
+                .await,
+            (true, false)
+        );
     }
 
     #[test]

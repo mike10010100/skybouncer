@@ -281,6 +281,9 @@ pub async fn oauth_callback(
                 if let Err(e) = eng.sync_sovereign_config(&enroll_did).await {
                     tracing::warn!(error = %e, did = %enroll_did, "Failed to sync sovereign config on enrollment");
                 }
+                if let Err(e) = eng.hydrate_blocks_from_pds(&enroll_did).await {
+                    tracing::warn!(error = %e, did = %enroll_did, "Failed to hydrate direct blocks on enrollment");
+                }
             });
 
             if let Some(old_token) = extract_cookie_value(&headers, "skybouncer_session") {

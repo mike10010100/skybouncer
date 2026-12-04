@@ -8,13 +8,13 @@ use parking_lot::RwLock;
 
 use crate::enricher::{
     collect_non_empty_alts, compute_reply_timing_signals, extract_fundraiser_urls_from_text,
-    AuthorActivitySignals, AuthorContext, ContextEnricher, ContextImageRef, EnrichedContext,
-    ParentPostContext, MAX_CONTEXT_IMAGES, MAX_POST_IMAGES,
+    ActorRelationship, AuthorActivitySignals, AuthorContext, ContextEnricher, ContextImageRef,
+    EnrichedContext, ParentPostContext, MAX_CONTEXT_IMAGES, MAX_POST_IMAGES,
 };
 use crate::matcher::Interaction;
 
-/// Mapping of `(target_did, candidate_did)` pairs to `(target_follows_candidate, candidate_follows_target)`.
-type RelationshipMap = HashMap<(String, String), (bool, bool)>;
+/// Mapping of `(target_did, candidate_did)` pairs to their live [`ActorRelationship`].
+type RelationshipMap = HashMap<(String, String), ActorRelationship>;
 
 /// Mock context enricher for deterministic hermetic testing.
 #[derive(Debug, Default, Clone)]
@@ -90,10 +90,53 @@ impl MockContextEnricher {
         target_follows_candidate: bool,
         candidate_follows_target: bool,
     ) {
-        self.relationships.write().insert(
-            (target_did.into(), candidate_did.into()),
-            (target_follows_candidate, candidate_follows_target),
-        );
+        let mut guard = self.relationships.write();
+        let entry = guard
+            .entry((target_did.into(), candidate_did.into()))
+            .or_default();
+        entry.target_follows_candidate = target_follows_candidate;
+        entry.candidate_follows_target = candidate_follows_target;
+    }
+
+    /// Injects a full [`ActorRelationship`] for `(target_did, candidate_did)`.
+    pub fn set_actor_relationship(
+        &self,
+        target_did: impl Into<String>,
+        candidate_did: impl Into<String>,
+        relationship: ActorRelationship,
+    ) {
+        self.relationships
+            .write()
+            .insert((target_did.into(), candidate_did.into()), relationship);
+    }
+
+    /// Injects a mock direct `app.bsky.graph.block` relationship where `target_did` blocks `candidate_did`.
+    pub fn set_blocking(
+        &self,
+        target_did: impl Into<String>,
+        candidate_did: impl Into<String>,
+        block_rkey: Option<impl Into<String>>,
+    ) {
+        let mut guard = self.relationships.write();
+        let entry = guard
+            .entry((target_did.into(), candidate_did.into()))
+            .or_default();
+        entry.target_blocks_candidate = true;
+        entry.block_rkey = block_rkey.map(Into::into);
+    }
+
+    /// Injects a mock block-list (`blockingByList`) relationship where `target_did` blocks `candidate_did`.
+    pub fn set_blocking_by_list(
+        &self,
+        target_did: impl Into<String>,
+        candidate_did: impl Into<String>,
+        blocked: bool,
+    ) {
+        let mut guard = self.relationships.write();
+        let entry = guard
+            .entry((target_did.into(), candidate_did.into()))
+            .or_default();
+        entry.target_blocks_candidate_by_list = blocked;
     }
 
     /// Injects a mock [`crate::dogpile::PostEngagementSnapshot`] keyed by its AT-URI.
@@ -214,11 +257,22 @@ impl ContextEnricher for MockContextEnricher {
     }
 
     async fn check_relationship(&self, target_did: &str, candidate_did: &str) -> (bool, bool) {
+        let rel = self
+            .check_actor_relationship(target_did, candidate_did)
+            .await;
+        (rel.target_follows_candidate, rel.candidate_follows_target)
+    }
+
+    async fn check_actor_relationship(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+    ) -> ActorRelationship {
         self.relationships
             .read()
             .get(&(target_did.to_string(), candidate_did.to_string()))
-            .copied()
-            .unwrap_or((false, false))
+            .cloned()
+            .unwrap_or_default()
     }
 
     async fn fetch_post_engagements(

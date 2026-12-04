@@ -41,8 +41,8 @@ use crate::enricher::{ContextEnricher, NoopContextEnricher};
 use crate::error::SkybouncerError;
 use crate::limiter::{EvaluationRateLimiter, RateLimiterConfig};
 use crate::matcher::{
-    BypassReason, FollowGraph, FollowSyncEvent, GateDecision, Interaction, NonFollowedGate,
-    TargetMatcher,
+    BlockSyncEvent, BypassReason, FollowGraph, FollowSyncEvent, GateDecision, Interaction,
+    NonFollowedGate, TargetMatcher,
 };
 use crate::modlist::{
     BounceOutcome, BounceRequest, BouncedUser, DeduplicationCache, ManualBounceOutcome,
@@ -665,6 +665,8 @@ pub struct EngineStats {
     pub interactions_matched: AtomicU64,
     /// Interactions dropped because author interacted with themselves.
     pub gate_bypassed_self: AtomicU64,
+    /// Interactions dropped because author is already blocked by the protected user.
+    pub gate_bypassed_blocked: AtomicU64,
     /// Interactions dropped because author is actively followed by the protected user.
     pub gate_bypassed_followed: AtomicU64,
     /// Interactions dropped because author follows the protected user (incoming follower).
@@ -748,6 +750,7 @@ impl EngineStats {
             follows_synced: AtomicU64::new(snapshot.follows_synced),
             interactions_matched: AtomicU64::new(snapshot.interactions_matched),
             gate_bypassed_self: AtomicU64::new(snapshot.gate_bypassed_self),
+            gate_bypassed_blocked: AtomicU64::new(snapshot.gate_bypassed_blocked),
             gate_bypassed_followed: AtomicU64::new(snapshot.gate_bypassed_followed),
             gate_bypassed_follower: AtomicU64::new(snapshot.gate_bypassed_follower),
             gate_bypassed_allowlist: AtomicU64::new(snapshot.gate_bypassed_allowlist),
@@ -792,6 +795,7 @@ impl EngineStats {
             follows_synced: self.follows_synced.load(Ordering::Relaxed),
             interactions_matched: self.interactions_matched.load(Ordering::Relaxed),
             gate_bypassed_self: self.gate_bypassed_self.load(Ordering::Relaxed),
+            gate_bypassed_blocked: self.gate_bypassed_blocked.load(Ordering::Relaxed),
             gate_bypassed_followed: self.gate_bypassed_followed.load(Ordering::Relaxed),
             gate_bypassed_follower: self.gate_bypassed_follower.load(Ordering::Relaxed),
             gate_bypassed_allowlist: self.gate_bypassed_allowlist.load(Ordering::Relaxed),
@@ -859,6 +863,9 @@ pub struct EngineStatsSnapshot {
     pub interactions_matched: u64,
     /// Interactions dropped because author interacted with themselves.
     pub gate_bypassed_self: u64,
+    /// Interactions dropped because author is already blocked by the protected user.
+    #[serde(default)]
+    pub gate_bypassed_blocked: u64,
     /// Interactions dropped because author is actively followed by the protected user.
     pub gate_bypassed_followed: u64,
     /// Interactions dropped because author follows the protected user (incoming follower).
@@ -943,7 +950,7 @@ pub struct EngineStatsSnapshot {
 /// Outcome of evaluating an interaction candidate through the moderation pipeline.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InteractionOutcome {
-    /// Dropped at the gate (self-interaction, followed author, incoming follower, or allowlisted author) with zero network/model cost.
+    /// Dropped at the gate (self-interaction, blocked author, followed author, incoming follower, or allowlisted author) with zero network/model cost.
     Bypassed {
         /// Reason for bypassing evaluation.
         reason: BypassReason,

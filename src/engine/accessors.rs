@@ -33,6 +33,39 @@ impl SkybouncerEngine {
         self.follow_graph.is_following(protected_did, candidate_did)
     }
 
+    /// Sub-microsecond check verifying if a protected user is blocking a candidate
+    /// (directly or via a non-expired cached block-list hit).
+    #[must_use]
+    pub fn is_blocking(&self, protected_did: &str, candidate_did: &str) -> bool {
+        self.follow_graph.is_blocking(protected_did, candidate_did)
+    }
+
+    /// Pre-seeds directly blocked DIDs with real repository rkeys on cold start.
+    pub fn hydrate_block_records<I, K, S>(
+        &self,
+        protected_did: impl Into<String>,
+        records: I,
+    ) -> usize
+    where
+        I: IntoIterator<Item = (K, S)>,
+        K: Into<String>,
+        S: Into<String>,
+    {
+        let mapped = records
+            .into_iter()
+            .map(|(rkey, did)| (rkey.into(), did.into()));
+        self.follow_graph.hydrate_block_batch(protected_did, mapped)
+    }
+
+    /// Pre-seeds directly blocked DIDs when repository rkeys are not known (e.g. for testing).
+    pub fn hydrate_blocks<I, S>(&self, protected_did: impl Into<String>, dids: I) -> usize
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.follow_graph.hydrate_blocked_dids(protected_did, dids)
+    }
+
     /// Pre-seeds followed DIDs for a protected user on cold start.
     pub fn hydrate_follows<I, S>(&self, protected_did: impl Into<String>, dids: I) -> usize
     where

@@ -1390,6 +1390,7 @@ impl BotCommandHandler {
                  • Bypassed (Followed Author): {}\n\
                  • Bypassed (Incoming Follower): {}\n\
                  • Bypassed (Self-Interaction): {}\n\
+                 • Bypassed (Blocked Author): {}\n\
                  • Bypassed (Allowlisted): {}\n\
                  • Dedup Cache Hits: {}\n\
                  • Heuristic Pre-Filter Flags: {}\n\
@@ -1413,6 +1414,7 @@ impl BotCommandHandler {
                 stats.gate_bypassed_followed,
                 stats.gate_bypassed_follower,
                 stats.gate_bypassed_self,
+                stats.gate_bypassed_blocked,
                 stats.gate_bypassed_allowlist,
                 stats.dedup_cache_hits,
                 stats.heuristic_violations,

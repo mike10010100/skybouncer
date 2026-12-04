@@ -2126,6 +2126,7 @@ async fn test_prometheus_metrics_endpoint() {
     assert!(body.contains("skybouncer_bounces_total 3"));
 
     assert!(body.contains("skybouncer_gate_bypassed_total{reason=\"self\"} 5"));
+    assert!(body.contains("skybouncer_gate_bypassed_total{reason=\"blocked\"} 0"));
     assert!(body.contains("skybouncer_gate_bypassed_total{reason=\"followed\"} 0"));
     assert!(body.contains("skybouncer_gate_bypassed_total{reason=\"allowlist\"} 0"));
 

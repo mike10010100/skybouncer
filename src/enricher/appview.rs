@@ -18,11 +18,12 @@ use crate::enricher::timing::{
     compute_reply_timing_signals, parse_iso8601_utc_secs, TID_TIMESTAMP_MIN_US,
 };
 use crate::enricher::{
-    collect_non_empty_alts, AuthorActivitySignals, AuthorContext, ContextEnricher, ContextImageRef,
-    EnrichedContext, ParentPostContext, PostEmbedSummary, QuotedAncestor, ThreadPost,
-    AUTHOR_FEED_RECENT_LIMIT, AUTHOR_FEED_TOP_LIMIT, DEFAULT_APPVIEW_ENDPOINT,
-    DEFAULT_CDN_ENDPOINT, MAX_CONTEXT_IMAGES, MAX_DISPLAY_NAME_CHARS, MAX_OTHER_REPLY_SNIPPETS,
-    MAX_POST_IMAGES, MAX_RENDERED_THREAD_ANCESTORS, REPLY_BLAST_WINDOW_SECS,
+    collect_non_empty_alts, ActorRelationship, AuthorActivitySignals, AuthorContext,
+    ContextEnricher, ContextImageRef, EnrichedContext, ParentPostContext, PostEmbedSummary,
+    QuotedAncestor, ThreadPost, AUTHOR_FEED_RECENT_LIMIT, AUTHOR_FEED_TOP_LIMIT,
+    DEFAULT_APPVIEW_ENDPOINT, DEFAULT_CDN_ENDPOINT, MAX_CONTEXT_IMAGES, MAX_DISPLAY_NAME_CHARS,
+    MAX_OTHER_REPLY_SNIPPETS, MAX_POST_IMAGES, MAX_RENDERED_THREAD_ANCESTORS,
+    REPLY_BLAST_WINDOW_SECS,
 };
 use crate::matcher::Interaction;
 
@@ -864,18 +865,26 @@ impl AppViewContextEnricher {
         self.client.fetch_follow_records(actor, limit).await
     }
 
-    /// Queries `app.bsky.graph.getRelationships` on the public AppView to check whether
-    /// `target_did` follows `candidate_did` (`following`) or `candidate_did` follows
-    /// `target_did` (`followedBy`).
+    /// Queries `app.bsky.graph.getRelationships` on the public AppView to check follow and block
+    /// relationships between `target_did` and `candidate_did` (`following`, `followedBy`,
+    /// `blocking`, and `blockingByList`).
     ///
-    /// Degrades gracefully to `(false, false)` on network or decode failure.
-    pub async fn fetch_relationship(&self, target_did: &str, candidate_did: &str) -> (bool, bool) {
+    /// Degrades gracefully to [`ActorRelationship::default`] on network or decode failure.
+    pub async fn fetch_actor_relationship(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+    ) -> ActorRelationship {
         #[derive(Deserialize)]
         struct RelationshipItem {
             #[serde(default)]
             following: Option<String>,
             #[serde(default, rename = "followedBy")]
             followed_by: Option<String>,
+            #[serde(default)]
+            blocking: Option<String>,
+            #[serde(default, rename = "blockingByList")]
+            blocking_by_list: Option<String>,
         }
         #[derive(Deserialize)]
         struct RelationshipsResponse {
@@ -894,16 +903,59 @@ impl AppViewContextEnricher {
             )
             .await
         else {
-            return (false, false);
+            return ActorRelationship::default();
         };
 
         let Some(rel) = resp.relationships.into_iter().next() else {
-            return (false, false);
+            return ActorRelationship::default();
         };
 
-        let is_following = rel.following.as_deref().is_some_and(|s| !s.is_empty());
-        let is_followed_by = rel.followed_by.as_deref().is_some_and(|s| !s.is_empty());
-        (is_following, is_followed_by)
+        let target_follows_candidate = rel
+            .following
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let candidate_follows_target = rel
+            .followed_by
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let blocking_uri = rel
+            .blocking
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_blocks_candidate = blocking_uri.is_some();
+        let block_rkey = blocking_uri.and_then(|uri| {
+            skybase::repo::split_at_uri(uri)
+                .filter(|(_, col, rk)| *col == "app.bsky.graph.block" && !rk.is_empty())
+                .map(|(_, _, rk)| rk.to_string())
+        });
+        let target_blocks_candidate_by_list = rel
+            .blocking_by_list
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        ActorRelationship {
+            target_follows_candidate,
+            candidate_follows_target,
+            target_blocks_candidate,
+            block_rkey,
+            target_blocks_candidate_by_list,
+        }
+    }
+
+    /// Queries `app.bsky.graph.getRelationships` on the public AppView to check whether
+    /// `target_did` follows `candidate_did` (`following`) or `candidate_did` follows
+    /// `target_did` (`followedBy`).
+    ///
+    /// Degrades gracefully to `(false, false)` on network or decode failure.
+    pub async fn fetch_relationship(&self, target_did: &str, candidate_did: &str) -> (bool, bool) {
+        let rel = self
+            .fetch_actor_relationship(target_did, candidate_did)
+            .await;
+        (rel.target_follows_candidate, rel.candidate_follows_target)
     }
 
     /// Resolves an ATProto handle to a DID via XRPC `com.atproto.identity.resolveHandle`.
@@ -1523,6 +1575,15 @@ impl ContextEnricher for AppViewContextEnricher {
 
     async fn check_relationship(&self, target_did: &str, candidate_did: &str) -> (bool, bool) {
         self.fetch_relationship(target_did, candidate_did).await
+    }
+
+    async fn check_actor_relationship(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+    ) -> ActorRelationship {
+        self.fetch_actor_relationship(target_did, candidate_did)
+            .await
     }
 
     async fn fetch_post_engagements(

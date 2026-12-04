@@ -747,6 +747,9 @@ async fn test_multi_target_post_with_self_interaction_and_friend_and_stranger() 
                     assert_eq!(interaction.author_did, PROTECTED_ALICE);
                     self_bypassed += 1;
                 }
+                BypassReason::BlockedAuthor => {
+                    panic!("Unexpected blocked author in this test");
+                }
                 BypassReason::FollowedAuthor => {
                     assert_eq!(interaction.target_did, PROTECTED_BOB);
                     assert_eq!(interaction.author_did, PROTECTED_ALICE);

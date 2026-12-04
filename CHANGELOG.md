@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.13] - 2026-12-04
+
+### Added
+
+- **Bypass Already-Blocked Accounts (`src/matcher/{follow_graph,gate,mod}.rs`, `src/enricher/{mod,appview,mock}.rs`, `src/engine/{mod,accessors,processing,lifecycle,modlist_ops,tenant_ops}.rs`, `src/daemon.rs`, `src/web/oauth.rs`)**:
+  - Added `BypassReason::BlockedAuthor` (`"blocked_author"`) and in-memory block tracking in `FollowGraph` combining direct `app.bsky.graph.block` records (with reverse `(protected_did, rkey) -> blocked_did` index for real-time Jetstream `Delete` unblocks) and a bounded 5-minute TTL cache (`list_blocks`, pruned during periodic maintenance and cleared on `pardon_user`) for block-list memberships (`blockingByList`).
+  - Added `ActorRelationship` and `ContextEnricher::check_actor_relationship` (with backwards-compatible default delegation to `check_relationship`), updating `AppViewContextEnricher` to parse both `blocking` (extracting the real record `rkey`) and `blockingByList` from `app.bsky.graph.getRelationships` while ignoring reverse `blockedBy` / `blockedByList` edges.
+  - Synchronized all `app.bsky.graph.block` commits (`Create`, `Update`, `Delete`) for protected DIDs in `dispatch_commit`, skipped already-blocked authors in `observe_interaction_for_dogpile`, and guarded every evaluation/action path (`fast_path`, `execute_deferred_action` for heuristic/eval-cache violations, `evaluate_candidate_inner`, and a final in-flight check in `act_on_verdict`) so already-blocked accounts never trigger classification, PDS bounces, or proactive DM alerts.
+  - Added bounded PDS cold-start direct-block hydration (`SkybouncerEngine::hydrate_blocks_from_pds`, up to 20 pages / 2,000 most recent blocks) called during startup PDS provisioning and OAuth tenant onboarding.
+  - Added `gate_bypassed_blocked` telemetry across `EngineStats` / `EngineStatsSnapshot`, Prometheus `/metrics` (`skybouncer_gate_bypassed_total{reason="blocked"}`), CLI `status` / shutdown summary, DM bot admin `status`, and the web dashboard `Gate Bypassed` KPI (`assets/dashboard.js`).
+
 ## [0.3.12] - 2026-11-29
 
 ### Added

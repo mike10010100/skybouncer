@@ -342,6 +342,92 @@ impl SkybouncerEngine {
             .unwrap_or_else(|_| Arc::clone(&self.pds_client))
     }
 
+    /// Hydrates direct `app.bsky.graph.block` records for `protected_did` from their sovereign PDS
+    /// into the in-memory block graph (bounded at 20 pages / 2,000 most recent blocks).
+    ///
+    /// Older direct blocks beyond the pagination bound and block-list (`app.bsky.graph.listblock`)
+    /// memberships are discovered lazily via `app.bsky.graph.getRelationships`.
+    ///
+    /// # Errors
+    /// Returns [`SkybouncerError`] if `protected_did` is invalid, PDS client resolution fails,
+    /// or `com.atproto.repo.listRecords` fails.
+    pub async fn hydrate_blocks_from_pds(
+        &self,
+        protected_did: &str,
+    ) -> Result<usize, SkybouncerError> {
+        const MAX_PAGES: usize = 20;
+        const PAGE_LIMIT: u32 = 100;
+
+        #[derive(Deserialize)]
+        struct RawBlockRecord {
+            #[serde(default)]
+            subject: Option<String>,
+        }
+
+        let protected_did = crate::util::require_non_empty_did(protected_did, "protected_did")?;
+        let mut records = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_PAGES {
+            let cursor_snapshot = cursor.clone();
+            let page = self
+                .with_pds_client_401_retry(protected_did, |pds_client| {
+                    let c = cursor_snapshot.clone();
+                    async move {
+                        pds_client
+                            .list_records::<RawBlockRecord>(
+                                protected_did,
+                                "app.bsky.graph.block",
+                                PAGE_LIMIT,
+                                c.as_deref(),
+                            )
+                            .await
+                            .map_err(|e| {
+                                SkybouncerError::Repo(format!(
+                                    "listRecords failed for app.bsky.graph.block: {e}"
+                                ))
+                            })
+                    }
+                })
+                .await?;
+
+            for item in page.records {
+                let Some(subject) = item
+                    .value
+                    .subject
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some((_, _, rkey)) = skybase::repo::split_at_uri(&item.uri) else {
+                    continue;
+                };
+                if !rkey.is_empty() {
+                    records.push((rkey.to_string(), subject.to_string()));
+                }
+            }
+
+            match page.cursor.filter(|c| !c.trim().is_empty()) {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+
+        let count = self.hydrate_block_records(protected_did, records);
+        if count > 0 {
+            info!(
+                did = %protected_did,
+                count,
+                "Hydrated direct block records from sovereign PDS"
+            );
+        }
+        Ok(count)
+    }
+
     /// Synchronizes sovereign moderation rules from the protected user's PDS repository.
     ///
     /// Reads `social.skybouncer.config` or list metadata description on the user's PDS.

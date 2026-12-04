@@ -139,6 +139,16 @@ pub async fn provision_pds_resources(
                 warn!(did = %did, error = %e, "Could not sync sovereign config from PDS");
             }
         }
+
+        if !engine
+            .tenant_registry()
+            .is_reauth_required(did)
+            .unwrap_or(false)
+        {
+            if let Err(e) = engine.hydrate_blocks_from_pds(did).await {
+                warn!(did = %did, error = %e, "Could not hydrate direct block records from PDS");
+            }
+        }
     }
     provisioned
 }

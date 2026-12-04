@@ -271,11 +271,19 @@ impl SkybouncerEngine {
             return CommitDispatch::Resolved(ProcessCommitResult::Ignored);
         }
 
-        // Tier 0.7: Defensive Distress Signal Intercepts (blocks & postgate detaches/disables)
-        if commit.collection.as_str() == "app.bsky.graph.block"
-            && commit.operation == CommitOperation::Create
-        {
-            if self.is_protected(&commit.did) && self.config.dogpile_config.enabled {
+        // Tier 0.7: Block Graph Sync & Defensive Distress Signal Intercepts (blocks & postgate detaches/disables)
+        if commit.collection.as_str() == "app.bsky.graph.block" {
+            let block_event = {
+                let guard = self.protected_dids.read();
+                self.follow_graph.handle_block_commit(commit, &guard)
+            };
+            if block_event != BlockSyncEvent::Ignored {
+                debug!(event = ?block_event, "Synchronized block graph from firehose commit");
+            }
+            if commit.operation == CommitOperation::Create
+                && self.is_protected(&commit.did)
+                && self.config.dogpile_config.enabled
+            {
                 let ts = monotonic_time_us();
                 self.dogpile_tracker.record_defensive_block(&commit.did, ts);
                 self.stats
@@ -400,6 +408,61 @@ impl SkybouncerEngine {
         }
     }
 
+    fn cache_discovered_block(
+        &self,
+        target_did: &str,
+        author_did: &str,
+        block_rkey: Option<String>,
+    ) {
+        if let Some(rkey) = block_rkey {
+            self.follow_graph.add_block(target_did, rkey, author_did);
+        } else {
+            self.follow_graph.cache_list_block(target_did, author_did);
+        }
+    }
+
+    async fn is_author_blocked_live(&self, target_did: &str, author_did: &str) -> bool {
+        if self.follow_graph.is_blocking(target_did, author_did) {
+            return true;
+        }
+        let rel = self
+            .enricher
+            .check_actor_relationship(target_did, author_did)
+            .await;
+        if rel.is_blocked_by_target() {
+            self.cache_discovered_block(target_did, author_did, rel.block_rkey);
+            return true;
+        }
+        false
+    }
+
+    fn record_heuristic_violation(&self, interaction: &Interaction, verdict: &Verdict) {
+        self.stats
+            .heuristic_violations
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .violations_detected
+            .fetch_add(1, Ordering::Relaxed);
+        debug!("Heuristic regex pre-filter detected violation at zero cost");
+
+        if self.config.dogpile_config.enabled {
+            self.dogpile_tracker.record_evaluation_outcome(
+                &interaction.target_did,
+                &crate::dogpile::canonical_focal_post_uri(interaction),
+                true,
+                monotonic_time_us(),
+            );
+        }
+
+        let eval_cache_key = format!("{}:{}", interaction.post_uri, interaction.target_did);
+        let _ = self.cache.set_evaluation(
+            &eval_cache_key,
+            &interaction.author_did,
+            verdict,
+            self.config.evaluation_ttl,
+        );
+    }
+
     /// Executes a deferred fast-path verdict (`eval_cache` hit or heuristic violation) on a background worker.
     pub(super) async fn execute_deferred_action(
         &self,
@@ -407,7 +470,31 @@ impl SkybouncerEngine {
         verdict: Verdict,
         is_heuristic: bool,
     ) -> Result<InteractionOutcome, SkybouncerError> {
-        if !is_heuristic {
+        let author_did = interaction.author_did.clone();
+        let target_did = interaction.target_did.clone();
+
+        if self.follow_graph.is_blocking(&target_did, &author_did)
+            || (verdict.is_violation()
+                && self.is_author_blocked_live(&target_did, &author_did).await)
+        {
+            self.stats
+                .gate_bypassed_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(
+                author = %author_did,
+                target = %target_did,
+                "Author is already blocked by protected user; skipping deferred action"
+            );
+            return Ok(InteractionOutcome::Bypassed {
+                reason: BypassReason::BlockedAuthor,
+                author_did,
+                target_did,
+            });
+        }
+
+        if is_heuristic {
+            self.record_heuristic_violation(&interaction, &verdict);
+        } else {
             self.stats.eval_cache_hits.fetch_add(1, Ordering::Relaxed);
         }
         let outcome = self.act_on_verdict(&interaction, verdict.clone()).await;
@@ -576,7 +663,12 @@ impl SkybouncerEngine {
         &self,
         interaction: &Interaction,
     ) -> Option<crate::dogpile::SurgeCandidate> {
-        if !self.config.dogpile_config.enabled || interaction.is_self_interaction() {
+        if !self.config.dogpile_config.enabled
+            || interaction.is_self_interaction()
+            || self
+                .follow_graph
+                .is_blocking(&interaction.target_did, &interaction.author_did)
+        {
             return None;
         }
         let is_in_network = self
@@ -614,6 +706,11 @@ impl SkybouncerEngine {
                 BypassReason::SelfInteraction => {
                     self.stats
                         .gate_bypassed_self
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                BypassReason::BlockedAuthor => {
+                    self.stats
+                        .gate_bypassed_blocked
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 BypassReason::FollowedAuthor => {
@@ -677,6 +774,22 @@ impl SkybouncerEngine {
                     is_heuristic: false,
                 });
             }
+            if verdict.is_violation() && self.is_author_blocked_live(&target_did, &author_did).await
+            {
+                self.stats
+                    .gate_bypassed_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    author = %author_did,
+                    target = %target_did,
+                    "Author is already blocked by protected user; skipping cached violation verdict"
+                );
+                return Ok(FastPath::Resolved(InteractionOutcome::Bypassed {
+                    reason: BypassReason::BlockedAuthor,
+                    author_did,
+                    target_did,
+                }));
+            }
             self.stats.eval_cache_hits.fetch_add(1, Ordering::Relaxed);
             debug!("Evaluation cache hit for post; reusing verdict");
             return Ok(FastPath::Resolved(
@@ -687,36 +800,30 @@ impl SkybouncerEngine {
         // Tier 6: Zero-Cost Regex Heuristic Pre-Filter (<500ns, $0 cost)
         let heuristic_verdict = self.heuristic_classifier.evaluate(interaction);
         if heuristic_verdict.is_violation() {
-            self.stats
-                .heuristic_violations
-                .fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .violations_detected
-                .fetch_add(1, Ordering::Relaxed);
-            debug!("Heuristic regex pre-filter detected violation at zero cost");
-
-            if self.config.dogpile_config.enabled {
-                self.dogpile_tracker.record_evaluation_outcome(
-                    &target_did,
-                    &crate::dogpile::canonical_focal_post_uri(interaction),
-                    true,
-                    monotonic_time_us(),
-                );
-            }
-
-            let _ = self.cache.set_evaluation(
-                &eval_cache_key,
-                &author_did,
-                &heuristic_verdict,
-                self.config.evaluation_ttl,
-            );
-
             if defer_remote_io {
                 return Ok(FastPath::DeferredAction {
                     verdict: heuristic_verdict,
                     is_heuristic: true,
                 });
             }
+
+            if self.is_author_blocked_live(&target_did, &author_did).await {
+                self.stats
+                    .gate_bypassed_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    author = %author_did,
+                    target = %target_did,
+                    "Author is already blocked by protected user; skipping heuristic violation"
+                );
+                return Ok(FastPath::Resolved(InteractionOutcome::Bypassed {
+                    reason: BypassReason::BlockedAuthor,
+                    author_did,
+                    target_did,
+                }));
+            }
+
+            self.record_heuristic_violation(interaction, &heuristic_verdict);
 
             let outcome = self
                 .act_on_verdict(interaction, heuristic_verdict.clone())
@@ -777,6 +884,24 @@ impl SkybouncerEngine {
             });
         }
 
+        // Double-check in-memory block graph in case the protected user blocked this author
+        // while this candidate was waiting in the evaluation queue.
+        if self.follow_graph.is_blocking(&target_did, &author_did) {
+            self.stats
+                .gate_bypassed_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(
+                author = %author_did,
+                target = %target_did,
+                "Author blocked while candidate was queued; skipping evaluation"
+            );
+            return Ok(InteractionOutcome::Bypassed {
+                author_did,
+                target_did,
+                reason: BypassReason::BlockedAuthor,
+            });
+        }
+
         // Double check dedup cache before making expensive model call,
         // in case a prior candidate from the same author already resulted in a bounce while this was queued!
         if self.cache.is_bounced_for(&target_did, &author_did)? {
@@ -792,16 +917,11 @@ impl SkybouncerEngine {
             });
         }
 
-        // Handle deferred Tier-5 cache hits and Tier-6 heuristic matches enqueued via eval_tx
-        // without performing AppView relationship queries or LLM calls.
+        // Handle deferred Tier-5 cache hits enqueued via eval_tx without performing LLM calls.
         let eval_cache_key = format!("{post_uri}:{target_did}");
         if let Some(verdict) = self.cache.get_evaluation(&eval_cache_key)? {
-            let is_heuristic = self
-                .heuristic_classifier
-                .evaluate(&interaction)
-                .is_violation();
             return self
-                .execute_deferred_action(interaction, verdict, is_heuristic)
+                .execute_deferred_action(interaction, verdict, false)
                 .await;
         }
 
@@ -828,16 +948,33 @@ impl SkybouncerEngine {
             });
         }
 
-        // Lazy relationship backfill: for large accounts (>7,100 followers) whose oldest
-        // followers sit beyond AppView `getFollowers` cursor pagination depth, verify the
-        // live `(target_did, author_did)` relationship via `app.bsky.graph.getRelationships`
-        // before invoking the AI classifier, caching any discovered follow/follower edge
-        // in `FollowGraph` so subsequent interactions are bypassed in <1µs at Tier 3.
-        let (target_follows_author, author_follows_target) = self
+        // Lazy relationship backfill: verify the live `(target_did, author_did)` relationship
+        // via `app.bsky.graph.getRelationships` before invoking the AI classifier, caching any
+        // discovered block (direct `blocking` or list-based `blockingByList`) or follow/follower
+        // edge in `FollowGraph` so subsequent interactions are bypassed in <1µs at Tier 3.
+        let rel = self
             .enricher
-            .check_relationship(&target_did, &author_did)
+            .check_actor_relationship(&target_did, &author_did)
             .await;
-        if target_follows_author {
+        if rel.is_blocked_by_target() {
+            self.cache_discovered_block(&target_did, &author_did, rel.block_rkey);
+            self.stats
+                .gate_bypassed_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(
+                author = %author_did,
+                target = %target_did,
+                direct_block = rel.target_blocks_candidate,
+                list_block = rel.target_blocks_candidate_by_list,
+                "Lazy relationship check confirmed protected user already blocks author; bypassing evaluation"
+            );
+            return Ok(InteractionOutcome::Bypassed {
+                author_did,
+                target_did,
+                reason: BypassReason::BlockedAuthor,
+            });
+        }
+        if rel.target_follows_candidate {
             self.follow_graph
                 .add_follow(&target_did, format!("lazy_{author_did}"), &author_did);
             self.stats
@@ -854,7 +991,7 @@ impl SkybouncerEngine {
                 reason: BypassReason::FollowedAuthor,
             });
         }
-        if author_follows_target {
+        if rel.candidate_follows_target {
             self.follow_graph.add_follower(
                 &target_did,
                 &author_did,
@@ -875,6 +1012,18 @@ impl SkybouncerEngine {
                     reason: BypassReason::FollowerAuthor,
                 });
             }
+        }
+
+        // Handle Tier-6 heuristic violations enqueued via eval_tx (when no fast_action_tx was provided)
+        // after live block/follow verification, avoiding redundant model calls.
+        let heuristic_verdict = self.heuristic_classifier.evaluate(&interaction);
+        if heuristic_verdict.is_violation() {
+            self.record_heuristic_violation(&interaction, &heuristic_verdict);
+            let outcome = self
+                .act_on_verdict(&interaction, heuristic_verdict.clone())
+                .await;
+            self.record_heuristic_log(&interaction, &outcome, &heuristic_verdict);
+            return outcome;
         }
 
         // Tier 4: Per-User Evaluation Rate Limiter (Anti-Denial-of-Wallet, PRD §5.2) - consume slot
@@ -1205,6 +1354,24 @@ impl SkybouncerEngine {
                         category,
                         confidence,
                         threshold,
+                    });
+                }
+
+                // Final zero-cost in-memory guard: if the protected user blocked this author
+                // while model classification was in flight, skip the PDS bounce and DM alert.
+                if self.follow_graph.is_blocking(&target_did, &author_did) {
+                    self.stats
+                        .gate_bypassed_blocked
+                        .fetch_add(1, Ordering::Relaxed);
+                    debug!(
+                        author = %author_did,
+                        target = %target_did,
+                        "Author was blocked by protected user while evaluation was in flight; skipping bounce"
+                    );
+                    return Ok(InteractionOutcome::Bypassed {
+                        author_did,
+                        target_did,
+                        reason: BypassReason::BlockedAuthor,
                     });
                 }
 

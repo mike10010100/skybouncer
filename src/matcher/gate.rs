@@ -17,6 +17,8 @@ use std::sync::Arc;
 pub enum BypassReason {
     /// Interaction is authored by the protected user themselves (self-reply, thread continuation, self-quote).
     SelfInteraction,
+    /// Author is already blocked by the protected user (directly or via a subscribed block list).
+    BlockedAuthor,
     /// Author is actively followed by the protected user.
     FollowedAuthor,
     /// Author follows the protected user (incoming follower).
@@ -31,6 +33,7 @@ impl BypassReason {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::SelfInteraction => "self_interaction",
+            Self::BlockedAuthor => "blocked_author",
             Self::FollowedAuthor => "followed_author",
             Self::FollowerAuthor => "follower_author",
             Self::AllowlistedAuthor => "allowlisted_author",
@@ -210,6 +213,17 @@ impl NonFollowedGate {
             };
         }
 
+        // Stage 1.5: Blocked author check (~65ns, $0 cost)
+        if self
+            .follow_graph
+            .is_blocking(&interaction.target_did, &interaction.author_did)
+        {
+            return GateDecision::Bypassed {
+                reason: BypassReason::BlockedAuthor,
+                interaction,
+            };
+        }
+
         // Stage 2: FollowGraph lookup (~65ns, $0 cost)
         // target_did is the protected user; author_did is the candidate author being checked
         if self
@@ -263,6 +277,14 @@ impl NonFollowedGate {
             };
         }
 
+        // Stage 1.5: Blocked author check (~65ns, $0 cost)
+        if follow_graph.is_blocking(&interaction.target_did, &interaction.author_did) {
+            return GateDecision::Bypassed {
+                reason: BypassReason::BlockedAuthor,
+                interaction,
+            };
+        }
+
         // Stage 2: FollowGraph lookup (~65ns, $0 cost)
         // target_did is the protected user; author_did is the candidate author being checked
         if follow_graph.is_following(&interaction.target_did, &interaction.author_did) {
@@ -294,6 +316,13 @@ impl NonFollowedGate {
         if interaction.is_self_interaction() {
             return GateDecision::Bypassed {
                 reason: BypassReason::SelfInteraction,
+                interaction,
+            };
+        }
+
+        if follow_graph.is_blocking(&interaction.target_did, &interaction.author_did) {
+            return GateDecision::Bypassed {
+                reason: BypassReason::BlockedAuthor,
                 interaction,
             };
         }
@@ -569,5 +598,229 @@ mod tests {
                 .bypass_reason(),
             Some(BypassReason::AllowlistedAuthor)
         );
+    }
+
+    #[test]
+    fn test_gate_blocked_author_bypass_and_precedence() {
+        let graph = Arc::new(FollowGraph::new());
+        let gate = NonFollowedGate::new(Arc::clone(&graph));
+
+        let protected = "did:plc:protected";
+        let blocked = "did:plc:spammer";
+
+        // Even if the author was previously followed/follower/allowlisted, a block takes precedence.
+        graph.add_follow(protected, "rk_follow", blocked);
+        graph.add_follower(protected, blocked, "rk_in");
+        gate.add_to_allowlist(protected, blocked);
+        graph.add_block(protected, "rk_block", blocked);
+
+        let interaction = Interaction::mock_test_candidate(blocked, protected, "buy crypto");
+        assert_eq!(
+            gate.evaluate(interaction.clone()).bypass_reason(),
+            Some(BypassReason::BlockedAuthor)
+        );
+        assert_eq!(BypassReason::BlockedAuthor.as_str(), "blocked_author");
+        assert_eq!(
+            NonFollowedGate::check_interaction(interaction.clone(), &graph).bypass_reason(),
+            Some(BypassReason::BlockedAuthor)
+        );
+        let allow = gate.allowlist().read().clone();
+        assert_eq!(
+            NonFollowedGate::check_interaction_with_allowlist(interaction, &graph, &allow)
+                .bypass_reason(),
+            Some(BypassReason::BlockedAuthor)
+        );
+
+        // Self-interaction still takes precedence over blocked state.
+        graph.add_block(protected, "rk_self_blk", protected);
+        let self_i = Interaction::mock_test_candidate(protected, protected, "self");
+        assert_eq!(
+            gate.evaluate(self_i).bypass_reason(),
+            Some(BypassReason::SelfInteraction)
+        );
+    }
+
+    #[test]
+    fn test_follow_graph_direct_blocks_list_blocks_and_commits() {
+        use crate::matcher::BlockSyncEvent;
+        use serde_json::json;
+        use skybase::ingest::{CommitOperation, JetstreamCommit};
+        use std::time::Duration;
+
+        let graph = FollowGraph::new();
+        let alice = "did:plc:alice";
+        let bob = "did:plc:bob";
+        let carol = "did:plc:carol";
+
+        // Empty arguments are ignored safely.
+        graph.add_block("", "rk", bob);
+        graph.add_block(alice, "", bob);
+        graph.add_block(alice, "rk", "");
+        assert_eq!(graph.block_count(alice), 0);
+
+        // Add direct block, multi-rkey reference counting, and rkey reassignment.
+        graph.add_block(alice, "rk1", bob);
+        graph.add_block(alice, "rk2", bob);
+        assert!(graph.is_blocking(alice, bob));
+        assert!(graph.is_directly_blocking(alice, bob));
+        assert_eq!(graph.block_count(alice), 1);
+
+        // Removing one rkey keeps bob blocked while rk2 still references bob.
+        assert_eq!(
+            graph.remove_block_by_rkey(alice, "rk1").as_deref(),
+            Some(bob)
+        );
+        assert!(graph.is_directly_blocking(alice, bob));
+
+        // Reassigning rk2 from bob -> carol cleans up bob and inserts carol.
+        graph.add_block(alice, "rk2", carol);
+        assert!(!graph.is_directly_blocking(alice, bob));
+        assert!(graph.is_directly_blocking(alice, carol));
+
+        // Removing by DID cleans up reverse index too.
+        assert!(graph.remove_block_by_did(alice, carol));
+        assert!(!graph.remove_block_by_did(alice, carol));
+        assert_eq!(graph.remove_block_by_rkey(alice, "rk2"), None);
+        assert_eq!(graph.block_count(alice), 0);
+
+        // Hydration helpers.
+        assert_eq!(
+            graph.hydrate_block_batch("", vec![("r1".into(), bob.into())]),
+            0
+        );
+        assert_eq!(graph.hydrate_block_batch(alice, Vec::new()), 0);
+        assert_eq!(
+            graph.hydrate_block_batch(
+                alice,
+                vec![("".into(), bob.into()), ("r1".into(), "".into())]
+            ),
+            0
+        );
+        assert_eq!(graph.block_count(alice), 0);
+        assert_eq!(graph.hydrate_blocked_dids(alice, [bob, "", carol]), 2);
+        assert!(graph.is_directly_blocking(alice, bob));
+        assert!(graph.is_directly_blocking(alice, carol));
+        graph.clear();
+        assert!(!graph.is_blocking(alice, bob));
+
+        // Jetstream commit sync for app.bsky.graph.block.
+        let mut protected = HashSet::new();
+        protected.insert(alice.to_string());
+
+        let wrong_col = JetstreamCommit {
+            did: alice.to_string(),
+            time_us: 1,
+            collection: "app.bsky.graph.follow".to_string(),
+            rkey: "rk_b1".to_string(),
+            operation: CommitOperation::Create,
+            cid: None,
+            record: Some(json!({ "subject": bob })),
+        };
+        assert_eq!(
+            graph.handle_block_commit(&wrong_col, &protected),
+            BlockSyncEvent::Ignored
+        );
+
+        let untracked_user = JetstreamCommit {
+            did: "did:plc:stranger".to_string(),
+            collection: "app.bsky.graph.block".to_string(),
+            ..wrong_col.clone()
+        };
+        assert_eq!(
+            graph.handle_block_commit(&untracked_user, &protected),
+            BlockSyncEvent::Ignored
+        );
+
+        let missing_subject = JetstreamCommit {
+            did: alice.to_string(),
+            collection: "app.bsky.graph.block".to_string(),
+            record: Some(json!({ "subject": "   " })),
+            ..wrong_col.clone()
+        };
+        assert_eq!(
+            graph.handle_block_commit(&missing_subject, &protected),
+            BlockSyncEvent::Ignored
+        );
+
+        let create_commit = JetstreamCommit {
+            did: alice.to_string(),
+            collection: "app.bsky.graph.block".to_string(),
+            rkey: "rk_b1".to_string(),
+            operation: CommitOperation::Create,
+            record: Some(json!({ "subject": bob })),
+            ..wrong_col.clone()
+        };
+        assert_eq!(
+            graph.handle_block_commit(&create_commit, &protected),
+            BlockSyncEvent::BlockAdded {
+                protected_did: alice.to_string(),
+                rkey: "rk_b1".to_string(),
+                blocked_did: bob.to_string(),
+            }
+        );
+        assert!(graph.is_directly_blocking(alice, bob));
+
+        let delete_commit = JetstreamCommit {
+            did: alice.to_string(),
+            collection: "app.bsky.graph.block".to_string(),
+            rkey: "rk_b1".to_string(),
+            operation: CommitOperation::Delete,
+            record: None,
+            ..wrong_col.clone()
+        };
+        assert_eq!(
+            graph.handle_block_commit(&delete_commit, &protected),
+            BlockSyncEvent::BlockRemoved {
+                protected_did: alice.to_string(),
+                rkey: "rk_b1".to_string(),
+                blocked_did: bob.to_string(),
+            }
+        );
+        assert!(!graph.is_blocking(alice, bob));
+
+        // Deleting an untracked rkey returns Ignored; payload subject fallback removes by DID.
+        assert_eq!(
+            graph.handle_block_commit(&delete_commit, &protected),
+            BlockSyncEvent::Ignored
+        );
+        graph.add_block(alice, "rk_other", carol);
+        let delete_with_subject = JetstreamCommit {
+            did: alice.to_string(),
+            collection: "app.bsky.graph.block".to_string(),
+            rkey: "rk_unknown".to_string(),
+            operation: CommitOperation::Delete,
+            record: Some(json!({ "subject": carol })),
+            ..wrong_col
+        };
+        assert_eq!(
+            graph.handle_block_commit(&delete_with_subject, &protected),
+            BlockSyncEvent::BlockRemoved {
+                protected_did: alice.to_string(),
+                rkey: "rk_unknown".to_string(),
+                blocked_did: carol.to_string(),
+            }
+        );
+        assert!(!graph.is_blocking(alice, carol));
+
+        // List-block TTL cache, explicit removal, expiry, and maintenance pruning.
+        graph.cache_list_block("", bob);
+        graph.cache_list_block(alice, "");
+        graph.cache_list_block(alice, bob);
+        assert!(graph.is_blocking(alice, bob));
+        assert!(!graph.is_directly_blocking(alice, bob));
+
+        assert!(graph.remove_list_block(alice, bob));
+        assert!(!graph.remove_list_block(alice, bob));
+        assert!(!graph.is_blocking(alice, bob));
+
+        graph.cache_list_block(alice, bob);
+        graph.set_list_block_age_for_test(
+            alice,
+            bob,
+            crate::matcher::DEFAULT_LIST_BLOCK_CACHE_TTL + Duration::from_secs(10),
+        );
+        assert!(!graph.is_blocking(alice, bob));
+        assert_eq!(graph.prune_expired_list_blocks(), 1);
+        assert_eq!(graph.prune_expired_list_blocks(), 0);
     }
 }

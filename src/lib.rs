@@ -70,7 +70,7 @@ pub use bot::{
 };
 pub use enricher::{
     compute_reply_timing_signals, decode_tid_timestamp_us, extract_fundraiser_urls_from_text,
-    extract_rkey_from_at_uri, parse_iso8601_utc_secs, AppViewContextEnricher,
+    extract_rkey_from_at_uri, parse_iso8601_utc_secs, ActorRelationship, AppViewContextEnricher,
     AuthorActivitySignals, AuthorContext, ContextEnricher, ContextImageRef, EnrichedContext,
     MockContextEnricher, NoopContextEnricher, ParentPostContext, PostEmbedSummary, QuotedAncestor,
     ThreadPost, AUTHOR_FEED_RECENT_LIMIT, AUTHOR_FEED_TOP_LIMIT, DEFAULT_APPVIEW_ENDPOINT,
@@ -128,8 +128,9 @@ pub use engine::{
 };
 pub use error::SkybouncerError;
 pub use matcher::{
-    extract_did_for_collection, extract_did_from_at_uri, BypassReason, FollowGraph,
+    extract_did_for_collection, extract_did_from_at_uri, BlockSyncEvent, BypassReason, FollowGraph,
     FollowSyncEvent, GateDecision, Interaction, InteractionType, NonFollowedGate, TargetMatcher,
+    DEFAULT_LIST_BLOCK_CACHE_TTL,
 };
 pub use modlist::{
     extract_rubric_from_list_description, fetch_sovereign_config,

@@ -608,6 +608,11 @@ pub fn format_final_telemetry(stats: &crate::engine::EngineStatsSnapshot) -> Str
     );
     let _ = writeln!(
         o,
+        "   Gate Bypassed (Blocked):      {}",
+        stats.gate_bypassed_blocked
+    );
+    let _ = writeln!(
+        o,
         "   Gate Bypassed (Followed):     {}",
         stats.gate_bypassed_followed
     );
@@ -720,12 +725,14 @@ mod telemetry_tests {
     fn format_final_telemetry_contains_counters() {
         let stats = crate::engine::EngineStatsSnapshot {
             commits_received: 1234,
+            gate_bypassed_blocked: 5,
             bounces_executed: 7,
             permitted: 99,
             ..Default::default()
         };
         let out = format_final_telemetry(&stats);
         assert!(out.contains("1234"));
+        assert!(out.contains("Gate Bypassed (Blocked):      5"));
         assert!(out.contains("Bounces Executed on PDS:      7"));
         assert!(out.contains("Permitted Interactions:       99"));
         assert!(out.contains("Final Skybouncer Operational Telemetry"));
