@@ -60,7 +60,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install CI Cargo Utilities
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny,cargo-audit
 
@@ -114,7 +114,7 @@ jobs:
           persist-credentials: false
 
       - name: Install ShellCheck
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: shellcheck
 
@@ -161,7 +161,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install CI Cargo Utilities
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest,cargo-llvm-cov
 
@@ -204,7 +204,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest & cargo-mutants
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest,cargo-mutants
 
