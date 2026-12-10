@@ -1,6 +1,6 @@
 [package]
 name = "skybouncer"
-version = "0.3.13"
+version = "0.3.14"
 edition = "2021"
 rust-version = "1.89"
 authors = ["Michael Paulauski <mike10010100@gmail.com>"]
@@ -34,8 +34,8 @@ telemetry = ["dep:tracing-subscriber"]
 
 [dependencies]
 # Sibling dependencies, consumed from crates.io (published by each repo's CI).
-skybase = { version = "0.1.13", default-features = false }
-skyauth = "0.3.14"
+skybase = { version = "0.1.14", default-features = false }
+skyauth = "0.3.15"
 
 # HTTP Web Framework & Networking
 axum = { version = "0.8", optional = true, default-features = false, features = ["json", "query", "tokio", "macros", "http1"] }

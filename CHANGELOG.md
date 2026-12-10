@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.14] - 2026-12-10
+
+### Changed
+
+- **Dependency & Security Updates**:
+  - Upgraded `skybase` to `0.1.14` and `skyauth` to `0.3.15`.
+  - Upgraded `serde_json` to `1.0.157` (resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`), `tower-http` to `0.7`, `rusqlite` to `0.43`, `tokio` to `1.54.1`, `hyper` to `1.13.0`, `rustls-webpki` to `0.103.17`, `webpki-roots` to `1.0.12`, and `rustls-pki-types` to `1.16.0`.
+
 ## [0.3.13] - 2026-12-04
 
 ### Added
