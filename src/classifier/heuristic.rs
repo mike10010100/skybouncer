@@ -35,13 +35,15 @@ pub struct HeuristicRule {
 /// Global cache of default compiled rules to avoid recompilation across multiple instances.
 static DEFAULT_RULES: OnceLock<Arc<Vec<HeuristicRule>>> = OnceLock::new();
 
-/// Zero-cost heuristic classifier using compiled regular expressions for instant pre-filtering.
+/// Zero-cost heuristic classifier using structural ATProto anomaly checks and compiled regular
+/// expressions for instant pre-filtering.
 ///
 /// Designed to execute in $< 500\,\text{ns}$ per interaction candidate with zero network calls,
-/// short-circuiting obvious spam before calling external model APIs.
+/// short-circuiting impossible reply-ref spoofing and obvious spam before calling external model APIs.
 #[derive(Debug, Clone)]
 pub struct HeuristicClassifier {
     rules: Arc<Vec<HeuristicRule>>,
+    check_structural_anomalies: bool,
 }
 
 impl HeuristicClassifier {
@@ -53,6 +55,7 @@ impl HeuristicClassifier {
         if let Some(cached) = DEFAULT_RULES.get() {
             return Ok(Self {
                 rules: Arc::clone(cached),
+                check_structural_anomalies: true,
             });
         }
 
@@ -88,14 +91,18 @@ impl HeuristicClassifier {
         let rules_arc = Arc::new(rules);
         let _ = DEFAULT_RULES.set(Arc::clone(&rules_arc));
 
-        Ok(Self { rules: rules_arc })
+        Ok(Self {
+            rules: rules_arc,
+            check_structural_anomalies: true,
+        })
     }
 
-    /// Creates an empty `HeuristicClassifier` with no rules configured.
+    /// Creates an empty `HeuristicClassifier` with no regex rules or structural anomaly checks configured.
     #[must_use]
     pub fn empty() -> Self {
         Self {
             rules: Arc::new(Vec::new()),
+            check_structural_anomalies: false,
         }
     }
 
@@ -126,6 +133,13 @@ impl HeuristicClassifier {
         self.rules.len()
     }
 
+    /// Returns `true` if structural ATProto anomaly checks (such as self-referencing reply records)
+    /// are enabled on this classifier.
+    #[must_use]
+    pub const fn checks_structural_anomalies(&self) -> bool {
+        self.check_structural_anomalies
+    }
+
     /// Synchronously evaluates raw text against all compiled heuristic rules.
     ///
     /// Execution is sub-microsecond and purely computational.
@@ -147,9 +161,18 @@ impl HeuristicClassifier {
         Verdict::permitted("No heuristic violations detected")
     }
 
-    /// Synchronously evaluates an incoming interaction candidate.
+    /// Synchronously evaluates an incoming interaction candidate against structural ATProto anomaly
+    /// checks and compiled text regex rules.
     #[must_use]
     pub fn evaluate(&self, interaction: &Interaction) -> Verdict {
+        if self.check_structural_anomalies && interaction.is_self_referencing_reply() {
+            return Verdict::Violation {
+                category: ViolationCategory::Spam,
+                confidence: 1.0,
+                reason: "Structural anomaly: self-referencing reply record (reply parent/root points to own post URI)"
+                    .to_string(),
+            };
+        }
         self.evaluate_text(&interaction.text)
     }
 }

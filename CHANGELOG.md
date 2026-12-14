@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.15] - 2026-12-13
+
+### Added
+
+- **Zero-Cost Self-Referencing Reply-Ref Detection (`src/matcher/interaction.rs`, `src/classifier/heuristic.rs`, `src/engine/{processing,simulate}.rs`)**:
+  - Added `Interaction::is_self_referencing_reply()` to detect ATProto posts whose `reply.parent.uri` or `reply.root.uri` points back to the post's own AT-URI (`post_uri`) — a cryptographically impossible self-reference in legitimate posts that automated mention-spam botnets exploit to hide mass-mention blasts under Replies, bypass reply threadgates, and trigger parent-chain loops in thread views.
+  - Added a short-circuit structural anomaly check at the front of `HeuristicClassifier::evaluate()` (enabled by default in `HeuristicClassifier::new()` / `Default` and disabled in `HeuristicClassifier::empty()`, inspected via `HeuristicClassifier::checks_structural_anomalies()`), returning an immediate `ViolationCategory::Spam` verdict (`confidence: 1.0`) at zero LLM cost before regex or semantic evaluation while leaving legitimate self-threads (same author DID, distinct rkey) unaffected.
+  - Updated heuristic pre-filter evaluation log outcome labels (`Bounced (Heuristic Pre-filter)`, `Below Threshold (Heuristic Pre-filter)`, `Error (Heuristic Pre-filter)`, and `Simulated: Would Bounce (Heuristic Pre-filter)`) to accurately reflect both structural and regex pre-filter matches.
+
 ## [0.3.14] - 2026-12-10
 
 ### Changed
