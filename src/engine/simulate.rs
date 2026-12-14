@@ -225,7 +225,7 @@ impl crate::engine::SkybouncerEngine {
             let meets_threshold = rubric.meets_threshold(&category, confidence);
             if persist_log {
                 let outcome_label = if meets_threshold {
-                    "Simulated: Would Bounce (Regex Pre-filter)"
+                    "Simulated: Would Bounce (Heuristic Pre-filter)"
                 } else {
                     "Simulated: Below Threshold (Permitted)"
                 };

@@ -990,6 +990,7 @@ async fn test_heuristic_empty_default_and_trait_impls() {
     // Empty classifier has no rules and permits everything.
     let empty = HeuristicClassifier::empty();
     assert_eq!(empty.rule_count(), 0);
+    assert!(!empty.checks_structural_anomalies());
     let interaction = skybouncer::matcher::Interaction::mock_test_candidate(
         "did:plc:a",
         "did:plc:t",
@@ -997,9 +998,10 @@ async fn test_heuristic_empty_default_and_trait_impls() {
     );
     assert!(!empty.evaluate(&interaction).is_violation());
 
-    // Default builds the full default rule set.
+    // Default builds the full default rule set and enables structural anomaly checks.
     let default = HeuristicClassifier::default();
     assert!(default.rule_count() >= 3);
+    assert!(default.checks_structural_anomalies());
 
     // Invalid custom regex is rejected.
     let mut c = HeuristicClassifier::new().unwrap();
@@ -1013,6 +1015,75 @@ async fn test_heuristic_empty_default_and_trait_impls() {
     assert!(!empty.classify(&interaction).await.unwrap().is_violation());
     assert!(empty.classify_with_rubric(&interaction, None).await.is_ok());
     assert_eq!(empty.model_name(), "heuristic_regex");
+}
+
+#[test]
+fn test_heuristic_self_referencing_reply_structural_anomaly() {
+    use skybouncer::classifier::{HeuristicClassifier, Verdict, ViolationCategory};
+    use skybouncer::matcher::{Interaction, InteractionType};
+
+    let classifier = HeuristicClassifier::default();
+    let empty = HeuristicClassifier::empty();
+
+    let own_uri = "at://did:plc:bot123/app.bsky.feed.post/3n4lajvzgpk6j";
+    let prior_own_uri = "at://did:plc:bot123/app.bsky.feed.post/3n4lajvzgpk6a";
+
+    // Benign text with both parent and root pointing to the post's own URI -> instant Spam 1.0
+    let self_ref_mention = Interaction::new(
+        "did:plc:bot123",
+        "did:plc:victim",
+        InteractionType::Mention,
+        own_uri,
+        "bafyreitestcid",
+        "Hello friend, hope you are well today",
+    )
+    .with_parent_uri(own_uri)
+    .with_root_uri(own_uri);
+
+    match classifier.evaluate(&self_ref_mention) {
+        Verdict::Violation {
+            category,
+            confidence,
+            reason,
+        } => {
+            assert_eq!(category, ViolationCategory::Spam);
+            assert!((confidence - 1.0).abs() < f64::EPSILON);
+            assert!(
+                reason.contains("self-referencing reply"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("Expected Spam violation for self-referencing reply, got {other:?}"),
+    }
+
+    // Empty classifier (used when heuristic pre-filter is disabled) permits it
+    assert!(!empty.evaluate(&self_ref_mention).is_violation());
+
+    // Root-only self-reference on a Quote interaction also bounces
+    let root_only_quote = Interaction::new(
+        "did:plc:bot123",
+        "did:plc:victim",
+        InteractionType::Quote,
+        own_uri,
+        "bafyreitestcid",
+        "Check this out",
+    )
+    .with_parent_uri(prior_own_uri)
+    .with_root_uri(own_uri);
+    assert!(classifier.evaluate(&root_only_quote).is_violation());
+
+    // Legitimate self-thread (same author DID, different rkey) MUST NOT trigger
+    let legit_self_thread = Interaction::new(
+        "did:plc:bot123",
+        "did:plc:victim",
+        InteractionType::Mention,
+        own_uri,
+        "bafyreitestcid",
+        "Continuing my own thread @victim.bsky.social",
+    )
+    .with_parent_uri(prior_own_uri)
+    .with_root_uri(prior_own_uri);
+    assert!(!classifier.evaluate(&legit_self_thread).is_violation());
 }
 
 #[tokio::test]

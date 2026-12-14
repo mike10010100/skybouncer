@@ -188,6 +188,24 @@ impl Interaction {
         self.author_did == self.target_did
     }
 
+    /// Returns `true` if this post's reply reference (`parent_uri` or `root_uri`) points back
+    /// to the post's own AT-URI (`post_uri`).
+    ///
+    /// In ATProto, a post's CID is computed over its record body including `reply.{parent,root}`,
+    /// so a legitimately constructed post cannot reference itself with a valid CID. Automated
+    /// mention-spam bots exploit missing PDS self-reference checks to file mass-mention posts
+    /// under Replies (keeping their profile's main Posts tab clean) while bypassing target
+    /// threadgates and triggering parent-chain cycles in thread views.
+    #[must_use]
+    pub fn is_self_referencing_reply(&self) -> bool {
+        let own = self.post_uri.trim();
+        if own.is_empty() {
+            return false;
+        }
+        self.parent_uri.as_deref().map(str::trim) == Some(own)
+            || self.root_uri.as_deref().map(str::trim) == Some(own)
+    }
+
     /// Attaches enriched context to this interaction.
     #[must_use]
     pub fn with_enriched_context(mut self, ctx: crate::enricher::EnrichedContext) -> Self {
@@ -313,5 +331,84 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_is_self_referencing_reply_detection() {
+        let own = "at://did:plc:bot123/app.bsky.feed.post/3n4lajvzgpk6j";
+        let other_own = "at://did:plc:bot123/app.bsky.feed.post/3n4lajvzgpk6k";
+
+        // Both parent and root point to own URI (actual Wave #47 botnet pattern)
+        let both = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Hi victim @victim.bsky.social",
+        )
+        .with_parent_uri(own)
+        .with_root_uri(own);
+        assert!(both.is_self_referencing_reply());
+
+        // Only parent points to own URI
+        let parent_only = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Hi victim",
+        )
+        .with_parent_uri(own)
+        .with_root_uri(other_own);
+        assert!(parent_only.is_self_referencing_reply());
+
+        // Only root points to own URI
+        let root_only = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Quote,
+            own,
+            "bafyreitest",
+            "Hi victim",
+        )
+        .with_parent_uri(other_own)
+        .with_root_uri(own);
+        assert!(root_only.is_self_referencing_reply());
+
+        // Normal self-thread reply (same author DID, DIFFERENT rkey) MUST NOT trigger
+        let self_thread = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Continuing my own thread @victim.bsky.social",
+        )
+        .with_parent_uri(other_own)
+        .with_root_uri(other_own);
+        assert!(!self_thread.is_self_referencing_reply());
+
+        // Normal standalone mention (no reply refs) and empty post_uri MUST NOT trigger
+        let standalone = Interaction::synthetic(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            "Hello @victim",
+            InteractionType::Mention,
+        );
+        assert!(!standalone.is_self_referencing_reply());
+
+        let empty_uri = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            "",
+            "bafyreitest",
+            "Hello",
+        )
+        .with_parent_uri("")
+        .with_root_uri("");
+        assert!(!empty_uri.is_self_referencing_reply());
     }
 }

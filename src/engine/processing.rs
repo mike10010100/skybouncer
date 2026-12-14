@@ -383,10 +383,12 @@ impl SkybouncerEngine {
         verdict: &Verdict,
     ) {
         let outcome_str = match outcome {
-            Ok(InteractionOutcome::Bounced { .. }) => "Bounced (Regex Pre-filter)",
-            Ok(InteractionOutcome::BelowThreshold { .. }) => "Below Threshold (Regex Pre-filter)",
+            Ok(InteractionOutcome::Bounced { .. }) => "Bounced (Heuristic Pre-filter)",
+            Ok(InteractionOutcome::BelowThreshold { .. }) => {
+                "Below Threshold (Heuristic Pre-filter)"
+            }
             Ok(other) => other.label(),
-            Err(_) => "Error (Regex Pre-filter)",
+            Err(_) => "Error (Heuristic Pre-filter)",
         };
         let target_handle = self.target_handle(&interaction.target_did);
         let log_entry = crate::modlist::cache::NewEvaluationLog::heuristic(
@@ -443,7 +445,7 @@ impl SkybouncerEngine {
         self.stats
             .violations_detected
             .fetch_add(1, Ordering::Relaxed);
-        debug!("Heuristic regex pre-filter detected violation at zero cost");
+        debug!("Heuristic pre-filter detected violation at zero cost");
 
         if self.config.dogpile_config.enabled {
             self.dogpile_tracker.record_evaluation_outcome(
@@ -797,7 +799,7 @@ impl SkybouncerEngine {
             ));
         }
 
-        // Tier 6: Zero-Cost Regex Heuristic Pre-Filter (<500ns, $0 cost)
+        // Tier 6: Zero-Cost Heuristic Pre-Filter (structural anomalies + regex rules, <500ns, $0 cost)
         let heuristic_verdict = self.heuristic_classifier.evaluate(interaction);
         if heuristic_verdict.is_violation() {
             if defer_remote_io {

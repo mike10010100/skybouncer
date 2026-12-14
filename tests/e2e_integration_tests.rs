@@ -1293,3 +1293,271 @@ async fn test_cursor_tracking_and_queue_hold_on_classifier_outage() {
         .expect_err("should exit when cancellation token fires");
     assert!(err.is_transient_classifier_error());
 }
+
+// =============================================================================
+// Scenario 12: Self-Referencing Reply-Ref Exploit Zero-Cost Bounce ($0 LLM Cost)
+// =============================================================================
+
+#[tokio::test]
+async fn test_scenario_12_self_referencing_reply_bounces_without_llm_call() {
+    let pds = MockPdsServer::start().await;
+    let jev = MockJevServer::start().await;
+
+    let cache = Arc::new(DeduplicationCache::open_in_memory().expect("in-memory cache"));
+    let follow_graph = Arc::new(FollowGraph::new());
+    let gate = Arc::new(NonFollowedGate::new(Arc::clone(&follow_graph)));
+
+    let rubric = RuleRubric::new("Block toxicity and spam", Sensitivity::Medium);
+    let modlist_manager =
+        Arc::new(ModListManager::from_shared_cache(Arc::clone(&cache)).with_rubric(rubric.clone()));
+    let pds_client = Arc::new(pds.pds_client("did:plc:alice"));
+    let classifier = jev.classifier(rubric.clone());
+
+    let config = SkybouncerConfig::new(["did:plc:alice"], rubric)
+        .with_channel_capacity(100)
+        .with_enable_heuristic_prefilter(true);
+
+    let engine = Arc::new(
+        SkybouncerEngine::new(
+            config,
+            Arc::clone(&follow_graph),
+            Arc::clone(&gate),
+            classifier,
+            Arc::clone(&modlist_manager),
+            pds_client,
+        )
+        .expect("e2e test engine"),
+    );
+
+    // 1. Mention-blast post whose reply.parent and reply.root point to its own AT-URI
+    // (real botnet pattern using embed: null + hardcoded dummy CID + trailing mention facet)
+    let mention_rkey = "3n4lajvzgpk6j";
+    let mention_bot_did = "did:plc:selfref_mention_bot";
+    let mention_own_uri = format!("at://{mention_bot_did}/app.bsky.feed.post/{mention_rkey}");
+    let mention_text = "Urgent Winter Aid Needed. Hi friend! Please help @alice.bsky.social";
+    let mention_start = mention_text.find("@alice.bsky.social").expect("mention");
+    let mention_end = mention_start + "@alice.bsky.social".len();
+    let mention_commit = JetstreamCommit {
+        did: mention_bot_did.to_string(),
+        time_us: 1_797_182_236_000_000,
+        collection: "app.bsky.feed.post".to_string(),
+        rkey: mention_rkey.to_string(),
+        operation: skybase::ingest::events::CommitOperation::Create,
+        cid: Some("bafyreirealpostcid1".to_string()),
+        record: Some(json!({
+            "$type": "app.bsky.feed.post",
+            "text": mention_text,
+            "embed": null,
+            "facets": [{
+                "index": { "byteStart": mention_start, "byteEnd": mention_end },
+                "features": [{
+                    "$type": "app.bsky.richtext.facet#mention",
+                    "did": "did:plc:alice"
+                }]
+            }],
+            "reply": {
+                "parent": {
+                    "uri": mention_own_uri,
+                    "cid": "bafyreihwdmw5tuyjgeoy5yz6xknrful6kviuo2mlc2fyuii52hmpn65ama"
+                },
+                "root": {
+                    "uri": mention_own_uri,
+                    "cid": "bafyreihwdmw5tuyjgeoy5yz6xknrful6kviuo2mlc2fyuii52hmpn65ama"
+                }
+            },
+            "createdAt": "2026-12-13T17:17:16.000Z"
+        })),
+    };
+
+    let result = engine
+        .process_commit(&mention_commit)
+        .await
+        .expect("process mention blast");
+    let outcomes = result.outcomes();
+    assert_eq!(outcomes.len(), 1);
+    match &outcomes[0] {
+        InteractionOutcome::Bounced {
+            author_did,
+            target_did,
+            category,
+            confidence,
+            ..
+        } => {
+            assert_eq!(author_did, mention_bot_did);
+            assert_eq!(target_did, "did:plc:alice");
+            assert_eq!(*category, ViolationCategory::Spam);
+            assert!((*confidence - 1.0).abs() < 1e-6);
+        }
+        other => panic!("Expected Bounced outcome for self-ref mention, got {other:?}"),
+    }
+    assert_eq!(
+        jev.classify_count.load(Ordering::SeqCst),
+        0,
+        "Self-referencing reply must bounce at zero LLM cost"
+    );
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 1);
+    assert!(cache.is_bounced(mention_bot_did).expect("cache"));
+
+    // 2. Quote-embed post with self-referencing reply ref targeting Alice
+    let quote_rkey = "3n4lajvzgpk6q";
+    let quote_bot_did = "did:plc:selfref_quote_bot";
+    let quote_own_uri = format!("at://{quote_bot_did}/app.bsky.feed.post/{quote_rkey}");
+    let quote_commit = JetstreamCommit {
+        did: quote_bot_did.to_string(),
+        time_us: 1_797_182_237_000_000,
+        collection: "app.bsky.feed.post".to_string(),
+        rkey: quote_rkey.to_string(),
+        operation: skybase::ingest::events::CommitOperation::Create,
+        cid: Some("bafyreirealpostcid2".to_string()),
+        record: Some(json!({
+            "$type": "app.bsky.feed.post",
+            "text": "Hi friend, please read this",
+            "embed": {
+                "$type": "app.bsky.embed.record",
+                "record": {
+                    "uri": "at://did:plc:alice/app.bsky.feed.post/alice_post_1",
+                    "cid": "bafyalicepostcid"
+                }
+            },
+            "reply": {
+                "parent": {
+                    "uri": quote_own_uri,
+                    "cid": "bafyreidummyquotecid"
+                },
+                "root": {
+                    "uri": quote_own_uri,
+                    "cid": "bafyreidummyquotecid"
+                }
+            },
+            "createdAt": "2026-12-13T17:17:17.000Z"
+        })),
+    };
+
+    let quote_result = engine
+        .process_commit(&quote_commit)
+        .await
+        .expect("process quote blast");
+    assert_eq!(quote_result.outcomes().len(), 1);
+    assert!(quote_result.outcomes()[0].is_bounced());
+    assert_eq!(jev.classify_count.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 2);
+    assert!(cache.is_bounced(quote_bot_did).expect("cache"));
+
+    // 3. Queued pipeline parity: self-referencing reply bounces with 0 LLM calls in queued path too
+    let (eval_tx, mut eval_rx) = tokio::sync::mpsc::channel(16);
+    let queued_bot_did = "did:plc:selfref_queued_bot";
+    let queued_rkey = "3n4lajvzgpk6z";
+    let queued_own_uri = format!("at://{queued_bot_did}/app.bsky.feed.post/{queued_rkey}");
+    let queued_commit = JetstreamCommit {
+        did: queued_bot_did.to_string(),
+        time_us: 1_797_182_238_000_000,
+        collection: "app.bsky.feed.post".to_string(),
+        rkey: queued_rkey.to_string(),
+        operation: skybase::ingest::events::CommitOperation::Create,
+        cid: Some("bafyreirealpostcid3".to_string()),
+        record: Some(json!({
+            "$type": "app.bsky.feed.post",
+            "text": "Hello @alice.bsky.social",
+            "facets": [{
+                "index": { "byteStart": 6, "byteEnd": 24 },
+                "features": [{
+                    "$type": "app.bsky.richtext.facet#mention",
+                    "did": "did:plc:alice"
+                }]
+            }],
+            "reply": {
+                "parent": {
+                    "uri": queued_own_uri,
+                    "cid": "bafyreihwdmw5tuyjgeoy5yz6xknrful6kviuo2mlc2fyuii52hmpn65ama"
+                },
+                "root": {
+                    "uri": queued_own_uri,
+                    "cid": "bafyreihwdmw5tuyjgeoy5yz6xknrful6kviuo2mlc2fyuii52hmpn65ama"
+                }
+            },
+            "createdAt": "2026-12-13T17:17:18.000Z"
+        })),
+    };
+    engine
+        .process_commit_queued(&queued_commit, &eval_tx)
+        .await
+        .expect("process queued");
+    let queued_candidate = eval_rx.recv().await.expect("queued candidate");
+    let queued_outcome = engine
+        .evaluate_candidate(queued_candidate)
+        .await
+        .expect("evaluate queued candidate");
+    assert!(queued_outcome.is_bounced());
+    assert_eq!(jev.classify_count.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 3);
+
+    // 4. Negative control: legitimate self-thread (same author DID, DIFFERENT rkey) mentioning Alice
+    let legit_did = "did:plc:legit_threader";
+    let legit_commit = JetstreamCommit {
+        did: legit_did.to_string(),
+        time_us: 1_797_182_239_000_000,
+        collection: "app.bsky.feed.post".to_string(),
+        rkey: "3n4lajvzgpk62".to_string(),
+        operation: skybase::ingest::events::CommitOperation::Create,
+        cid: Some("bafyreilegitcid".to_string()),
+        record: Some(json!({
+            "$type": "app.bsky.feed.post",
+            "text": "Continuing my ATProto thread, cc @alice.bsky.social",
+            "facets": [{
+                "index": { "byteStart": 33, "byteEnd": 51 },
+                "features": [{
+                    "$type": "app.bsky.richtext.facet#mention",
+                    "did": "did:plc:alice"
+                }]
+            }],
+            "reply": {
+                "parent": {
+                    "uri": format!("at://{legit_did}/app.bsky.feed.post/3n4lajvzgpk61"),
+                    "cid": "bafyreiparentokcid"
+                },
+                "root": {
+                    "uri": format!("at://{legit_did}/app.bsky.feed.post/3n4lajvzgpk60"),
+                    "cid": "bafyreirootokcid"
+                }
+            },
+            "createdAt": "2026-12-13T17:17:19.000Z"
+        })),
+    };
+    let legit_result = engine
+        .process_commit(&legit_commit)
+        .await
+        .expect("process legit self-thread");
+    assert_eq!(legit_result.outcomes().len(), 1);
+    assert!(
+        matches!(
+            &legit_result.outcomes()[0],
+            InteractionOutcome::Permitted { .. }
+        ),
+        "Legitimate self-thread must not be caught by self-referencing reply heuristic: {:?}",
+        legit_result.outcomes()[0]
+    );
+    assert_eq!(
+        jev.classify_count.load(Ordering::SeqCst),
+        1,
+        "Legitimate self-thread must fall through to semantic classifier"
+    );
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 3);
+    assert!(!cache.is_bounced(legit_did).expect("cache"));
+    let listitem_subjects: Vec<String> = pds
+        .created_records
+        .lock()
+        .iter()
+        .filter(|r| r.get("collection").and_then(|v| v.as_str()) == Some("app.bsky.graph.listitem"))
+        .filter_map(|r| {
+            r.get("record")
+                .and_then(|rec| rec.get("subject"))
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(listitem_subjects.len(), 3);
+    assert!(listitem_subjects.contains(&mention_bot_did.to_string()));
+    assert!(listitem_subjects.contains(&quote_bot_did.to_string()));
+    assert!(listitem_subjects.contains(&queued_bot_did.to_string()));
+    assert!(!listitem_subjects.contains(&legit_did.to_string()));
+}
