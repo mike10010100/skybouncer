@@ -1,6 +1,6 @@
 [package]
 name = "skybouncer"
-version = "0.3.15"
+version = "0.3.16"
 edition = "2021"
 rust-version = "1.89"
 authors = ["Michael Paulauski <mike10010100@gmail.com>"]
@@ -58,7 +58,7 @@ regex = "1.10"
 unicode-segmentation = { version = "1.12", optional = true }
 
 # Embedded Database & Persistence
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Serialization & JSON
 serde = { version = "1.0", features = ["derive"] }

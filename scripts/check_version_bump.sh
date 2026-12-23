@@ -66,7 +66,8 @@ fi
 # Extract base version from base branch
 BASE_VERSION=""
 if git cat-file -e "${BASE_REF}:Cargo.toml" 2>/dev/null; then
-    BASE_VERSION=$(git show "${BASE_REF}:Cargo.toml" | grep -m1 '^[[:space:]]*version[[:space:]]*=' | awk -F'"' '{print $2}')
+    BASE_CARGO=$(git show "${BASE_REF}:Cargo.toml")
+    BASE_VERSION=$(grep -m1 '^[[:space:]]*version[[:space:]]*=' <<< "${BASE_CARGO}" | awk -F'"' '{print $2}')
 fi
 
 if [[ -z "${BASE_VERSION}" ]]; then
