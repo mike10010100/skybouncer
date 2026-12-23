@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.17] - 2026-12-22
+
+### Changed
+
+- Updated GitHub Actions pins in `.github/workflows/ci.yml` (`dtolnay/rust-toolchain`, `taiki-e/install-action` v2.91.2, superseding Dependabot PR #81).
+- Updated `version-bump-check` workflow condition to also check `github.event.pull_request.user.login != 'dependabot[bot]'` so Dependabot PRs remain exempt even when rebased/updated manually.
+
 ## [0.3.16] - 2026-12-22
 
 ### Fixed
