@@ -427,9 +427,10 @@ impl SkybouncerEngine {
         if self.follow_graph.is_blocking(target_did, author_did) {
             return true;
         }
+        let pds_provider = self.pds_provider();
         let rel = self
             .enricher
-            .check_actor_relationship(target_did, author_did)
+            .check_actor_relationship_with_pds(target_did, author_did, &pds_provider)
             .await;
         if rel.is_blocked_by_target() {
             self.cache_discovered_block(target_did, author_did, rel.block_rkey);
@@ -954,9 +955,10 @@ impl SkybouncerEngine {
         // via `app.bsky.graph.getRelationships` before invoking the AI classifier, caching any
         // discovered block (direct `blocking` or list-based `blockingByList`) or follow/follower
         // edge in `FollowGraph` so subsequent interactions are bypassed in <1µs at Tier 3.
+        let pds_provider = self.pds_provider();
         let rel = self
             .enricher
-            .check_actor_relationship(&target_did, &author_did)
+            .check_actor_relationship_with_pds(&target_did, &author_did, &pds_provider)
             .await;
         if rel.is_blocked_by_target() {
             self.cache_discovered_block(&target_did, &author_did, rel.block_rkey);
@@ -1049,8 +1051,13 @@ impl SkybouncerEngine {
             });
         }
 
-        // Context Enricher: Fetch author profile & parent post context (PRD §3 & §4.2)
-        let enriched = self.enricher.enrich(&interaction).await;
+        // Context Enricher: Fetch author profile & parent post context (PRD §3 & §4.2),
+        // falling back to authenticated AppView reads proxied through the target tenant's PDS
+        // when public AppView lookups fail or appear restricted (e.g. `!no-unauthenticated`).
+        let enriched = self
+            .enricher
+            .enrich_with_pds(&interaction, &pds_provider)
+            .await;
         if let Some(handle) = enriched
             .author
             .as_ref()

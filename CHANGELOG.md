@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.18] - 2026-12-25
+
+### Added
+
+- **Tenant PDS-Proxy Authenticated AppView Fallback (`src/enricher/{pds_proxy,appview,mod}.rs`, `src/engine/{tenant_ops,processing,storm_ops}.rs`, `src/lib.rs`)**:
+  - Added a DPoP-signed XRPC GET helper (`src/enricher/pds_proxy.rs`, `DEFAULT_PDS_PROXY_TIMEOUT = 2.5s`) that proxies `app.bsky.*` reads through the protected tenant's own PDS (`target_did`) using their existing `atproto transition:generic` OAuth grant, with SSRF URL validation, DNS-pinned HTTP clients, bounded response/error reads, RFC 9449 `DPoP-Nonce` caching + single challenge retry, and placeholder-token filtering.
+  - Added object-safe `PdsClientProvider` (`resolve`, `refresh_after_401`) and backwards-compatible `*_with_pds` methods on `ContextEnricher` (`enrich_with_pds`, `check_actor_relationship_with_pds`, `fetch_post_engagements_with_pds`, `fetch_actor_followers_count_with_pds`), re-exporting `PdsClientProvider` and `DEFAULT_PDS_PROXY_TIMEOUT` at the crate root.
+  - Updated `AppViewContextEnricher` with lazy 2-phase fallback: Phase 1 queries the unauthenticated public AppView with zero PDS overhead on the happy path; Phase 2 falls back to the protected user's PDS only when a lookup fails, a profile carries `!no-unauthenticated` with empty public feeds, a thread node carries `#threadItemNoUnauthenticated`, or `getPosts` omits URIs, with max-1 OAuth token refresh on HTTP 401.
+  - Added `EnginePdsProvider` in `SkybouncerEngine` (short-circuiting `reauth_required` tenants and propagating single-flight refresh failures to `reauth_notifier`) and wired PDS fallback across live relationship checks, context enrichment, and Storm Mode engagement/follower lookups.
+
 ## [0.3.17] - 2026-12-22
 
 ### Changed

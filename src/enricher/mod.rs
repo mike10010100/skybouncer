@@ -11,15 +11,19 @@ use crate::matcher::Interaction;
 mod appview;
 mod fundraiser;
 mod mock;
+mod pds_proxy;
 mod timing;
 
 pub use appview::AppViewContextEnricher;
 pub use fundraiser::extract_fundraiser_urls_from_text;
 pub use mock::MockContextEnricher;
+pub use pds_proxy::DEFAULT_PDS_PROXY_TIMEOUT;
 pub use timing::{
     compute_reply_timing_signals, decode_tid_timestamp_us, extract_rkey_from_at_uri,
     parse_iso8601_utc_secs,
 };
+
+pub(crate) use pds_proxy::is_usable_pds_client;
 
 #[cfg(any(feature = "web", test))]
 pub(crate) use appview::is_valid_image_magic_bytes;
@@ -807,6 +811,31 @@ impl ActorRelationship {
     }
 }
 
+/// Lazy provider of tenant-authenticated [`skybase::repo::PdsRepoClient`] handles for
+/// authenticated AppView fallback proxied through the protected user's sovereign PDS.
+///
+/// Invoked **only** when unauthenticated public AppView reads fail or appear restricted
+/// (for example due to `!no-unauthenticated`), preserving zero session/PDS overhead on
+/// the happy path and keeping enrichment immune to blocks against any shared bot account.
+#[async_trait]
+pub trait PdsClientProvider: Send + Sync {
+    /// Resolves an authenticated PDS client owned by `target_did`, if available.
+    async fn resolve(
+        &self,
+        target_did: &str,
+    ) -> Option<std::sync::Arc<skybase::repo::PdsRepoClient>>;
+
+    /// Performs a single-flight OAuth token refresh for `target_did` after a PDS-proxied
+    /// read fails with HTTP 401 or an expired access token, returning the refreshed client.
+    async fn refresh_after_401(
+        &self,
+        _target_did: &str,
+        _failed_client: &std::sync::Arc<skybase::repo::PdsRepoClient>,
+    ) -> Option<std::sync::Arc<skybase::repo::PdsRepoClient>> {
+        None
+    }
+}
+
 /// Asynchronous trait for enriching interaction candidates before classification.
 #[async_trait]
 pub trait ContextEnricher: Send + Sync {
@@ -814,6 +843,19 @@ pub trait ContextEnricher: Send + Sync {
     ///
     /// Must never fail or block the pipeline; failures should degrade gracefully to [`EnrichedContext::empty`].
     async fn enrich(&self, interaction: &Interaction) -> EnrichedContext;
+
+    /// Enriches an interaction, falling back to authenticated AppView reads proxied through
+    /// the protected user's PDS (`pds_provider`) when unauthenticated public AppView lookups
+    /// fail or are restricted (e.g. `!no-unauthenticated`).
+    ///
+    /// Defaults to [`Self::enrich`] for mock/no-op enrichers.
+    async fn enrich_with_pds(
+        &self,
+        interaction: &Interaction,
+        _pds_provider: &dyn PdsClientProvider,
+    ) -> EnrichedContext {
+        self.enrich(interaction).await
+    }
 
     /// Resolves an ATProto handle to a DID via XRPC `com.atproto.identity.resolveHandle`.
     ///
@@ -865,6 +907,20 @@ pub trait ContextEnricher: Send + Sync {
         }
     }
 
+    /// Queries the live follow and block relationship between `target_did` and `candidate_did`,
+    /// falling back to `target_did`'s authenticated PDS proxy if the public AppView request fails.
+    ///
+    /// Defaults to [`Self::check_actor_relationship`].
+    async fn check_actor_relationship_with_pds(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+        _pds_provider: &dyn PdsClientProvider,
+    ) -> ActorRelationship {
+        self.check_actor_relationship(target_did, candidate_did)
+            .await
+    }
+
     /// Fetches batched engagement metadata (likes, reposts, replies, quotes, text) for up to
     /// 25 post AT-URIs per chunk via `app.bsky.feed.getPosts`.
     async fn fetch_post_engagements(
@@ -874,10 +930,36 @@ pub trait ContextEnricher: Send + Sync {
         Vec::new()
     }
 
+    /// Fetches batched engagement metadata, falling back to `target_did`'s authenticated PDS
+    /// proxy for any AT-URIs omitted or rejected by the public AppView.
+    ///
+    /// Defaults to [`Self::fetch_post_engagements`].
+    async fn fetch_post_engagements_with_pds(
+        &self,
+        _target_did: &str,
+        uris: &[String],
+        _pds_provider: &dyn PdsClientProvider,
+    ) -> Vec<crate::dogpile::PostEngagementSnapshot> {
+        self.fetch_post_engagements(uris).await
+    }
+
     /// Resolves an actor's follower count (`followersCount`) via `app.bsky.actor.getProfile`
     /// or cached target profile metadata.
     async fn fetch_actor_followers_count(&self, _did: &str) -> Option<u64> {
         None
+    }
+
+    /// Resolves an actor's follower count, falling back to `target_did`'s authenticated PDS
+    /// proxy if the public AppView lookup returns `None`.
+    ///
+    /// Defaults to [`Self::fetch_actor_followers_count`].
+    async fn fetch_actor_followers_count_with_pds(
+        &self,
+        _target_did: &str,
+        actor_did: &str,
+        _pds_provider: &dyn PdsClientProvider,
+    ) -> Option<u64> {
+        self.fetch_actor_followers_count(actor_did).await
     }
 }
 

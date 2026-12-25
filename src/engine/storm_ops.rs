@@ -64,10 +64,13 @@ impl SkybouncerEngine {
             }
         }
 
+        let pds_provider = self.pds_provider();
         let snapshots = if fetch_uris.is_empty() {
             Vec::new()
         } else {
-            self.enricher.fetch_post_engagements(&fetch_uris).await
+            self.enricher
+                .fetch_post_engagements_with_pds(&candidate.target_did, &fetch_uris, &pds_provider)
+                .await
         };
 
         let mut focal_post: Option<PostEngagementSnapshot> = None;
@@ -92,7 +95,11 @@ impl SkybouncerEngine {
 
         let target_followers = self
             .enricher
-            .fetch_actor_followers_count(&candidate.target_did)
+            .fetch_actor_followers_count_with_pds(
+                &candidate.target_did,
+                &candidate.target_did,
+                &pds_provider,
+            )
             .await;
 
         let mut metrics = candidate.initial_metrics.clone();
@@ -120,7 +127,11 @@ impl SkybouncerEngine {
             } else {
                 let fetched = self
                     .enricher
-                    .fetch_actor_followers_count(&top.author_did)
+                    .fetch_actor_followers_count_with_pds(
+                        &candidate.target_did,
+                        &top.author_did,
+                        &pds_provider,
+                    )
                     .await;
                 top.author_followers = fetched;
                 fetched
