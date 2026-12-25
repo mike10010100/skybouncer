@@ -8,19 +8,22 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use skybase::repo::PdsRepoClient;
 
 use crate::enricher::fundraiser::{
     extract_fundraiser_urls_from_text, extract_urls_from_embed_obj, extract_urls_from_record_obj,
     push_unique_fundraiser_url,
 };
+use crate::enricher::pds_proxy::{self, PdsProxyError};
 use crate::enricher::timing::{
     compute_reply_timing_signals, parse_iso8601_utc_secs, TID_TIMESTAMP_MIN_US,
 };
 use crate::enricher::{
     collect_non_empty_alts, ActorRelationship, AuthorActivitySignals, AuthorContext,
-    ContextEnricher, ContextImageRef, EnrichedContext, ParentPostContext, PostEmbedSummary,
-    QuotedAncestor, ThreadPost, AUTHOR_FEED_RECENT_LIMIT, AUTHOR_FEED_TOP_LIMIT,
+    ContextEnricher, ContextImageRef, EnrichedContext, ParentPostContext, PdsClientProvider,
+    PostEmbedSummary, QuotedAncestor, ThreadPost, AUTHOR_FEED_RECENT_LIMIT, AUTHOR_FEED_TOP_LIMIT,
     DEFAULT_APPVIEW_ENDPOINT, DEFAULT_CDN_ENDPOINT, MAX_CONTEXT_IMAGES, MAX_DISPLAY_NAME_CHARS,
     MAX_OTHER_REPLY_SNIPPETS, MAX_POST_IMAGES, MAX_RENDERED_THREAD_ANCESTORS,
     REPLY_BLAST_WINDOW_SECS,
@@ -62,6 +65,59 @@ struct ThreadFetchResult {
     embeds: Vec<Option<PostEmbedSummary>>,
     context_image_refs: Vec<ContextImageRef>,
     focal_post: Option<ParentPostContext>,
+    saw_no_unauthenticated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceError {
+    Unauthorized,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum XrpcSource<'a> {
+    Public(&'a skybase::appview::AppViewClient),
+    PdsProxy {
+        client: &'a PdsRepoClient,
+        ssrf_filter: &'a skyauth::ssrf::SsrfFilter,
+    },
+}
+
+impl XrpcSource<'_> {
+    async fn get<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, SourceError> {
+        match self {
+            Self::Public(client) => client.get(endpoint, query).await.map_err(|_| SourceError::Other),
+            Self::PdsProxy {
+                client,
+                ssrf_filter,
+            } => pds_proxy::get_xrpc(client, ssrf_filter, endpoint, query)
+                .await
+                .map_err(|e| match e {
+                    PdsProxyError::Unauthorized(msg) => {
+                        tracing::debug!(
+                            endpoint = %endpoint,
+                            did = %client.did(),
+                            error = %msg,
+                            "Tenant PDS-proxy AppView read returned unauthorized; eligible for OAuth refresh"
+                        );
+                        SourceError::Unauthorized
+                    }
+                    other => {
+                        tracing::debug!(
+                            endpoint = %endpoint,
+                            did = %client.did(),
+                            error = %other,
+                            "Tenant PDS-proxy AppView read failed; degrading gracefully"
+                        );
+                        SourceError::Other
+                    }
+                }),
+        }
+    }
 }
 
 struct BudgetGuard {
@@ -161,17 +217,20 @@ pub(crate) fn is_valid_image_magic_bytes(bytes: &[u8]) -> bool {
         || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
-/// AppView HTTP client resolving author profiles and parent posts via public XRPC endpoints.
+/// AppView HTTP client resolving author profiles and parent posts via public XRPC endpoints,
+/// with optional authenticated tenant PDS-proxy fallback for restricted records (`!no-unauthenticated`).
 ///
-/// Delegates all XRPC reads and cursor pagination to [`skybase::appview::AppViewClient`];
+/// Delegates public XRPC reads and cursor pagination to [`skybase::appview::AppViewClient`];
 /// this type layers skybouncer's interaction-level enrichment (parallel author/target/parent/quote/image
-/// fetch, cached target profiles, and thread ancestor resolution) and PLC-directory fallback on top.
+/// fetch, cached target profiles, thread ancestor resolution, and tenant PDS-proxy fallback) and
+/// PLC-directory fallback on top.
 #[derive(Debug, Clone)]
 pub struct AppViewContextEnricher {
     client: skybase::appview::AppViewClient,
     thread_context: bool,
     author_feed_context: bool,
     target_cache: Arc<RwLock<HashMap<String, (AuthorContext, Instant)>>>,
+    ssrf_filter: skyauth::ssrf::SsrfFilter,
     identity_resolver: skyauth::identity::IdentityResolver,
 }
 
@@ -216,15 +275,24 @@ impl AppViewContextEnricher {
         appview_endpoint: impl Into<String>,
         cdn_endpoint: impl Into<String>,
     ) -> Self {
+        let ssrf_filter = skyauth::ssrf::SsrfFilter::default();
         Self {
             client: skybase::appview::AppViewClient::with_endpoints(appview_endpoint, cdn_endpoint),
             thread_context: false,
             author_feed_context: false,
             target_cache: Arc::new(RwLock::new(HashMap::new())),
-            identity_resolver: skyauth::identity::IdentityResolver::new(
-                skyauth::ssrf::SsrfFilter::default(),
-            ),
+            ssrf_filter,
+            identity_resolver: skyauth::identity::IdentityResolver::new(ssrf_filter),
         }
+    }
+
+    /// Overrides the [`skyauth::ssrf::SsrfFilter`] applied to tenant PDS-proxy fallback reads
+    /// and DID identity resolution (defaults to strict `SsrfFilter::new(false)`).
+    #[must_use]
+    pub fn with_ssrf_filter(mut self, filter: skyauth::ssrf::SsrfFilter) -> Self {
+        self.ssrf_filter = filter;
+        self.identity_resolver = skyauth::identity::IdentityResolver::new(filter);
+        self
     }
 
     /// Enables or disables full conversation-thread ancestor resolution during [`ContextEnricher::enrich`].
@@ -279,35 +347,85 @@ impl AppViewContextEnricher {
         }
     }
 
-    /// Fetches author profile metadata from the AppView.
-    async fn fetch_author_profile(&self, did: &str) -> Option<AuthorContext> {
-        let profile = self.client.fetch_profile(did).await?;
-        Some(AuthorContext {
-            handle: profile.handle,
-            display_name: profile
-                .display_name
-                .map(|s| s.chars().take(MAX_DISPLAY_NAME_CHARS).collect()),
-            description: profile.description,
-            followers_count: profile.followers_count,
-            follows_count: profile.follows_count,
-            created_at: profile.created_at,
-        })
+    /// Fetches author profile metadata and whether the profile carries `!no-unauthenticated`.
+    async fn fetch_author_profile_from(
+        &self,
+        source: XrpcSource<'_>,
+        did: &str,
+    ) -> Result<Option<(AuthorContext, bool)>, SourceError> {
+        #[derive(Deserialize)]
+        struct RawLabel {
+            #[serde(default)]
+            val: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawAuthorProfile {
+            #[serde(default)]
+            handle: Option<String>,
+            #[serde(default, alias = "display_name")]
+            display_name: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default, alias = "followers_count")]
+            followers_count: Option<u64>,
+            #[serde(default, alias = "follows_count")]
+            follows_count: Option<u64>,
+            #[serde(default, alias = "created_at")]
+            created_at: Option<String>,
+            #[serde(default)]
+            labels: Vec<RawLabel>,
+        }
+
+        let resp = source
+            .get::<RawAuthorProfile>("app.bsky.actor.getProfile", &[("actor", did.to_string())])
+            .await?;
+        let has_no_unauthenticated = resp
+            .labels
+            .iter()
+            .any(|l| l.val.trim() == "!no-unauthenticated");
+        Ok(Some((
+            AuthorContext {
+                handle: resp.handle,
+                display_name: resp
+                    .display_name
+                    .map(|s| s.chars().take(MAX_DISPLAY_NAME_CHARS).collect()),
+                description: resp.description,
+                followers_count: resp.followers_count,
+                follows_count: resp.follows_count,
+                created_at: resp.created_at,
+            },
+            has_no_unauthenticated,
+        )))
     }
 
-    /// Fetches and caches protected target profile metadata from the AppView (20-minute TTL).
+    /// Fetches author profile metadata from the public AppView.
+    async fn fetch_author_profile(&self, did: &str) -> Option<AuthorContext> {
+        self.fetch_author_profile_from(XrpcSource::Public(&self.client), did)
+            .await
+            .ok()
+            .flatten()
+            .map(|(ctx, _)| ctx)
+    }
+
+    /// Fetches and caches protected target profile metadata from `source` (20-minute TTL).
     ///
     /// Verifies that the returned profile DID matches `did` so unparameterized test mocks
     /// returning another actor's profile do not misattribute identity.
-    async fn fetch_target_profile(&self, did: &str) -> Option<AuthorContext> {
+    async fn fetch_target_profile_from(
+        &self,
+        source: XrpcSource<'_>,
+        did: &str,
+    ) -> Result<Option<AuthorContext>, SourceError> {
         let clean = did.trim();
         if !clean.starts_with("did:") {
-            return None;
+            return Ok(None);
         }
         let now = Instant::now();
         {
             if let Some((cached, cached_at)) = self.target_cache.read().get(clean) {
                 if now.saturating_duration_since(*cached_at) < TARGET_PROFILE_CACHE_TTL {
-                    return Some(cached.clone());
+                    return Ok(Some(cached.clone()));
                 }
             }
         }
@@ -331,14 +449,12 @@ impl AppViewContextEnricher {
             created_at: Option<String>,
         }
 
-        let resp = self
-            .client
+        let resp = source
             .get::<RawTargetProfile>("app.bsky.actor.getProfile", &[("actor", clean.to_string())])
-            .await
-            .ok()?;
+            .await?;
 
         if resp.did.as_deref() != Some(clean) {
-            return None;
+            return Ok(None);
         }
 
         let ctx = AuthorContext {
@@ -352,7 +468,7 @@ impl AppViewContextEnricher {
             created_at: resp.created_at,
         };
         if ctx.handle.is_none() && ctx.display_name.is_none() {
-            return None;
+            return Ok(None);
         }
 
         {
@@ -368,17 +484,53 @@ impl AppViewContextEnricher {
             }
             cache.insert(clean.to_string(), (ctx.clone(), insert_now));
         }
-        Some(ctx)
+        Ok(Some(ctx))
     }
 
-    /// Fetches parent post text content from the AppView.
-    async fn fetch_parent_post(&self, uri: &str) -> Option<ParentPostContext> {
-        let post = self.client.fetch_post(uri).await?;
-        Some(ParentPostContext {
-            author_did: post.author_did,
-            text: post.text,
-            cid: post.cid,
-        })
+    /// Fetches parent post text content from `source` via `app.bsky.feed.getPosts`.
+    async fn fetch_parent_post_from(
+        &self,
+        source: XrpcSource<'_>,
+        uri: &str,
+    ) -> Result<Option<ParentPostContext>, SourceError> {
+        #[derive(Deserialize)]
+        struct RawRecord {
+            #[serde(default)]
+            text: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RawAuthor {
+            did: String,
+        }
+        #[derive(Deserialize)]
+        struct RawPostView {
+            author: RawAuthor,
+            #[serde(default)]
+            record: serde_json::Value,
+            #[serde(default)]
+            cid: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RawPostsResponse {
+            #[serde(default)]
+            posts: Vec<RawPostView>,
+        }
+
+        let raw = source
+            .get::<RawPostsResponse>("app.bsky.feed.getPosts", &[("uris", uri.to_string())])
+            .await?;
+        let Some(first) = raw.posts.into_iter().next() else {
+            return Ok(None);
+        };
+        let text = serde_json::from_value::<RawRecord>(first.record)
+            .ok()
+            .and_then(|r| r.text)
+            .unwrap_or_default();
+        Ok(Some(ParentPostContext {
+            author_did: first.author.did,
+            text,
+            cid: first.cid,
+        }))
     }
 
     /// Extracts the `app.bsky.embed.record#viewRecord` payload from a post `embed` view object.
@@ -643,31 +795,76 @@ impl AppViewContextEnricher {
     ///
     /// Returns an empty vector on any AppView failure.
     pub async fn fetch_thread_ancestors(&self, uri: &str) -> Vec<ThreadPost> {
-        self.fetch_thread_chain_with_quotes(uri, false, "", "")
-            .await
-            .ancestors
+        self.fetch_thread_chain_with_quotes_from(
+            XrpcSource::Public(&self.client),
+            uri,
+            false,
+            "",
+            "",
+        )
+        .await
+        .map_or_else(|_| Vec::new(), |res| res.ancestors)
     }
 
-    /// Resolves the conversation thread anchored at `parent_uri`, including `parent_uri`
-    /// itself as the newest ancestor (along with its `cid`, embedded quoted posts, and embed
-    /// metadata) when `getPostThread` returns the parent post as the focal `thread.post` node.
-    async fn fetch_thread_from_parent(
+    /// Resolves the conversation thread for `interaction` (anchored at `parent_uri` or
+    /// standalone `quote_uri`) from `source`.
+    async fn fetch_thread_for_interaction(
         &self,
-        parent_uri: &str,
-        candidate_author_did: &str,
-        candidate_text: &str,
-    ) -> ThreadFetchResult {
-        self.fetch_thread_chain_with_quotes(parent_uri, true, candidate_author_did, candidate_text)
-            .await
+        source: XrpcSource<'_>,
+        interaction: &Interaction,
+    ) -> Result<ThreadFetchResult, SourceError> {
+        match (
+            self.thread_context,
+            interaction.parent_uri.as_deref(),
+            interaction.quote_uri.as_deref(),
+        ) {
+            (true, Some(uri), _) => {
+                self.fetch_thread_chain_with_quotes_from(
+                    source,
+                    uri,
+                    true,
+                    &interaction.author_did,
+                    &interaction.text,
+                )
+                .await
+            }
+            (true, None, Some(quote_uri)) => {
+                let result = self
+                    .fetch_thread_chain_with_quotes_from(
+                        source,
+                        quote_uri,
+                        true,
+                        &interaction.author_did,
+                        &interaction.text,
+                    )
+                    .await?;
+                let focal_post = result.focal_post.clone();
+                if result.ancestors.len() > 1
+                    || !result.quotes.is_empty()
+                    || !result.embeds.is_empty()
+                    || !result.context_image_refs.is_empty()
+                {
+                    Ok(result)
+                } else {
+                    Ok(ThreadFetchResult {
+                        focal_post,
+                        saw_no_unauthenticated: result.saw_no_unauthenticated,
+                        ..ThreadFetchResult::default()
+                    })
+                }
+            }
+            _ => Ok(ThreadFetchResult::default()),
+        }
     }
 
-    async fn fetch_thread_chain_with_quotes(
+    async fn fetch_thread_chain_with_quotes_from(
         &self,
+        source: XrpcSource<'_>,
         uri: &str,
         include_focal_when_parent: bool,
         candidate_author_did: &str,
         candidate_text: &str,
-    ) -> ThreadFetchResult {
+    ) -> Result<ThreadFetchResult, SourceError> {
         #[derive(Deserialize)]
         struct RawAuthor {
             did: String,
@@ -692,6 +889,8 @@ impl AppViewContextEnricher {
         }
         #[derive(Deserialize)]
         struct RawThreadNode {
+            #[serde(default, rename = "$type")]
+            node_type: Option<String>,
             #[serde(default)]
             uri: Option<String>,
             #[serde(default)]
@@ -705,11 +904,18 @@ impl AppViewContextEnricher {
             thread: RawThreadNode,
         }
 
+        let is_no_unauth_node = |node: &RawThreadNode| {
+            node.node_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("nounauthenticated"))
+        };
+
         let mut chain = Vec::new();
         let mut quotes = Vec::new();
         let mut embeds = Vec::new();
         let mut post_image_refs: Vec<Vec<ContextImageRef>> = Vec::new();
         let mut focal_post: Option<ParentPostContext> = None;
+        let mut saw_no_unauthenticated = false;
         let mut visited = std::collections::HashSet::new();
         let mut current_uri = Some(uri.to_string());
         let mut is_first_hop = true;
@@ -719,8 +925,7 @@ impl AppViewContextEnricher {
             if !visited.insert(query_uri.clone()) {
                 break;
             }
-            let resp = self
-                .client
+            let resp = source
                 .get::<RawThreadResponse>(
                     "app.bsky.feed.getPostThread",
                     &[
@@ -731,10 +936,17 @@ impl AppViewContextEnricher {
                 )
                 .await;
 
-            let Ok(r) = resp else {
-                break;
+            let r = match resp {
+                Ok(r) => r,
+                Err(SourceError::Unauthorized) if is_first_hop => {
+                    return Err(SourceError::Unauthorized);
+                }
+                Err(_) => break,
             };
             let thread = r.thread;
+            if is_no_unauth_node(&thread) {
+                saw_no_unauthenticated = true;
+            }
 
             let first_hop = is_first_hop;
             let include_focal = if is_first_hop {
@@ -784,6 +996,9 @@ impl AppViewContextEnricher {
 
             let mut cursor = thread.parent;
             while let Some(node) = cursor {
+                if is_no_unauth_node(&node) {
+                    saw_no_unauthenticated = true;
+                }
                 if let Some(post) = node.post {
                     let quote = post.embed.as_ref().and_then(Self::extract_ancestor_quote);
                     let (embed_summary, refs) = Self::extract_post_embed_and_refs(
@@ -834,13 +1049,14 @@ impl AppViewContextEnricher {
             trimmed_embeds.clear();
         }
         let context_image_refs = post_image_refs.pop().unwrap_or_default();
-        ThreadFetchResult {
+        Ok(ThreadFetchResult {
             ancestors,
             quotes: trimmed_quotes,
             embeds: trimmed_embeds,
             context_image_refs,
             focal_post,
-        }
+            saw_no_unauthenticated,
+        })
     }
 
     /// Fetches initial followed DIDs for an actor from the public AppView (XRPC `app.bsky.graph.getFollows`).
@@ -865,16 +1081,12 @@ impl AppViewContextEnricher {
         self.client.fetch_follow_records(actor, limit).await
     }
 
-    /// Queries `app.bsky.graph.getRelationships` on the public AppView to check follow and block
-    /// relationships between `target_did` and `candidate_did` (`following`, `followedBy`,
-    /// `blocking`, and `blockingByList`).
-    ///
-    /// Degrades gracefully to [`ActorRelationship::default`] on network or decode failure.
-    pub async fn fetch_actor_relationship(
+    async fn fetch_actor_relationship_from(
         &self,
+        source: XrpcSource<'_>,
         target_did: &str,
         candidate_did: &str,
-    ) -> ActorRelationship {
+    ) -> Result<ActorRelationship, SourceError> {
         #[derive(Deserialize)]
         struct RelationshipItem {
             #[serde(default)]
@@ -892,8 +1104,7 @@ impl AppViewContextEnricher {
             relationships: Vec<RelationshipItem>,
         }
 
-        let Ok(resp) = self
-            .client
+        let resp = source
             .get::<RelationshipsResponse>(
                 "app.bsky.graph.getRelationships",
                 &[
@@ -901,13 +1112,10 @@ impl AppViewContextEnricher {
                     ("others", candidate_did.to_string()),
                 ],
             )
-            .await
-        else {
-            return ActorRelationship::default();
-        };
+            .await?;
 
         let Some(rel) = resp.relationships.into_iter().next() else {
-            return ActorRelationship::default();
+            return Ok(ActorRelationship::default());
         };
 
         let target_follows_candidate = rel
@@ -937,13 +1145,79 @@ impl AppViewContextEnricher {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
 
-        ActorRelationship {
+        Ok(ActorRelationship {
             target_follows_candidate,
             candidate_follows_target,
             target_blocks_candidate,
             block_rkey,
             target_blocks_candidate_by_list,
+        })
+    }
+
+    /// Queries `app.bsky.graph.getRelationships` on the public AppView to check follow and block
+    /// relationships between `target_did` and `candidate_did` (`following`, `followedBy`,
+    /// `blocking`, and `blockingByList`).
+    ///
+    /// Degrades gracefully to [`ActorRelationship::default`] on network or decode failure.
+    pub async fn fetch_actor_relationship(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+    ) -> ActorRelationship {
+        self.fetch_actor_relationship_from(
+            XrpcSource::Public(&self.client),
+            target_did,
+            candidate_did,
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Queries `app.bsky.graph.getRelationships` on the public AppView, falling back to
+    /// `target_did`'s authenticated PDS proxy if the public request fails.
+    pub async fn fetch_actor_relationship_with_pds(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+        pds_provider: &dyn PdsClientProvider,
+    ) -> ActorRelationship {
+        if let Ok(rel) = self
+            .fetch_actor_relationship_from(
+                XrpcSource::Public(&self.client),
+                target_did,
+                candidate_did,
+            )
+            .await
+        {
+            return rel;
         }
+        let Some(mut pds_client) = pds_provider.resolve(target_did).await else {
+            return ActorRelationship::default();
+        };
+        for attempt in 0..2 {
+            let src = XrpcSource::PdsProxy {
+                client: &pds_client,
+                ssrf_filter: &self.ssrf_filter,
+            };
+            match self
+                .fetch_actor_relationship_from(src, target_did, candidate_did)
+                .await
+            {
+                Ok(rel) => return rel,
+                Err(SourceError::Unauthorized) if attempt == 0 => {
+                    if let Some(refreshed) = pds_provider
+                        .refresh_after_401(target_did, &pds_client)
+                        .await
+                    {
+                        pds_client = refreshed;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        ActorRelationship::default()
     }
 
     /// Queries `app.bsky.graph.getRelationships` on the public AppView to check whether
@@ -1099,11 +1373,11 @@ impl AppViewContextEnricher {
         None
     }
 
-    /// Fetches batched engagement metadata for up to 25 AT-URIs per AppView `getPosts` request.
-    pub async fn fetch_post_engagements(
+    async fn fetch_post_engagements_from(
         &self,
-        uris: &[String],
-    ) -> Vec<crate::dogpile::PostEngagementSnapshot> {
+        source: XrpcSource<'_>,
+        clean_uris: &[&str],
+    ) -> Result<Vec<crate::dogpile::PostEngagementSnapshot>, SourceError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RawAuthor {
@@ -1139,22 +1413,16 @@ impl AppViewContextEnricher {
         }
 
         let mut results = Vec::new();
-        let clean_uris: Vec<&str> = uris
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| s.starts_with("at://"))
-            .collect();
-
         for chunk in clean_uris.chunks(25) {
             let query: Vec<(&str, String)> =
                 chunk.iter().map(|u| ("uris", (*u).to_string())).collect();
-            let Ok(resp) = self
-                .client
+            let resp = match source
                 .get::<RawPostsResp>("app.bsky.feed.getPosts", &query)
                 .await
-            else {
-                continue;
+            {
+                Ok(r) => r,
+                Err(SourceError::Unauthorized) => return Err(SourceError::Unauthorized),
+                Err(SourceError::Other) => continue,
             };
             for p in resp.posts {
                 let text = serde_json::from_value::<RawRecord>(p.record)
@@ -1181,6 +1449,87 @@ impl AppViewContextEnricher {
                 });
             }
         }
+        Ok(results)
+    }
+
+    /// Fetches batched engagement metadata for up to 25 AT-URIs per AppView `getPosts` request.
+    pub async fn fetch_post_engagements(
+        &self,
+        uris: &[String],
+    ) -> Vec<crate::dogpile::PostEngagementSnapshot> {
+        let clean_uris: Vec<&str> = uris
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("at://"))
+            .collect();
+        if clean_uris.is_empty() {
+            return Vec::new();
+        }
+        self.fetch_post_engagements_from(XrpcSource::Public(&self.client), &clean_uris)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Fetches batched engagement metadata, falling back to `target_did`'s authenticated PDS
+    /// proxy for any AT-URIs omitted or rejected by the public AppView.
+    pub async fn fetch_post_engagements_with_pds(
+        &self,
+        target_did: &str,
+        uris: &[String],
+        pds_provider: &dyn PdsClientProvider,
+    ) -> Vec<crate::dogpile::PostEngagementSnapshot> {
+        let clean_uris: Vec<&str> = uris
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("at://"))
+            .collect();
+        if clean_uris.is_empty() {
+            return Vec::new();
+        }
+        let mut results = self
+            .fetch_post_engagements_from(XrpcSource::Public(&self.client), &clean_uris)
+            .await
+            .unwrap_or_default();
+
+        let present: std::collections::HashSet<&str> =
+            results.iter().map(|s| s.uri.as_str()).collect();
+        let missing: Vec<&str> = clean_uris
+            .iter()
+            .copied()
+            .filter(|u| !present.contains(*u))
+            .collect();
+        if missing.is_empty() {
+            return results;
+        }
+
+        let Some(mut pds_client) = pds_provider.resolve(target_did).await else {
+            return results;
+        };
+        for attempt in 0..2 {
+            let src = XrpcSource::PdsProxy {
+                client: &pds_client,
+                ssrf_filter: &self.ssrf_filter,
+            };
+            match self.fetch_post_engagements_from(src, &missing).await {
+                Ok(recovered) => {
+                    results.extend(recovered);
+                    break;
+                }
+                Err(SourceError::Unauthorized) if attempt == 0 => {
+                    if let Some(refreshed) = pds_provider
+                        .refresh_after_401(target_did, &pds_client)
+                        .await
+                    {
+                        pds_client = refreshed;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         results
     }
 
@@ -1201,6 +1550,46 @@ impl AppViewContextEnricher {
         self.fetch_author_profile(clean)
             .await
             .and_then(|a| a.followers_count)
+    }
+
+    /// Resolves an actor's follower count, falling back to `target_did`'s authenticated PDS
+    /// proxy when the public AppView lookup returns `None`.
+    pub async fn fetch_actor_followers_count_with_pds(
+        &self,
+        target_did: &str,
+        actor_did: &str,
+        pds_provider: &dyn PdsClientProvider,
+    ) -> Option<u64> {
+        if let Some(count) = self.fetch_actor_followers_count(actor_did).await {
+            return Some(count);
+        }
+        let clean = actor_did.trim();
+        if !clean.starts_with("did:") {
+            return None;
+        }
+        let mut pds_client = pds_provider.resolve(target_did).await?;
+        for attempt in 0..2 {
+            let src = XrpcSource::PdsProxy {
+                client: &pds_client,
+                ssrf_filter: &self.ssrf_filter,
+            };
+            match self.fetch_author_profile_from(src, clean).await {
+                Ok(Some((profile, _))) => return profile.followers_count,
+                Ok(None) => return None,
+                Err(SourceError::Unauthorized) if attempt == 0 => {
+                    if let Some(refreshed) = pds_provider
+                        .refresh_after_401(target_did, &pds_client)
+                        .await
+                    {
+                        pds_client = refreshed;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        None
     }
 
     fn extract_fundraiser_urls_from_feed_item(item: &serde_json::Value) -> Vec<String> {
@@ -1233,18 +1622,19 @@ impl AppViewContextEnricher {
         urls
     }
 
-    async fn fetch_author_feed(
+    async fn fetch_author_feed_from(
         &self,
+        source: XrpcSource<'_>,
         actor: &str,
         filter: &str,
         limit: u8,
-    ) -> Vec<serde_json::Value> {
+    ) -> Result<Vec<serde_json::Value>, SourceError> {
         #[derive(Deserialize)]
         struct RawFeedResp {
             #[serde(default)]
             feed: Vec<serde_json::Value>,
         }
-        self.client
+        source
             .get::<RawFeedResp>(
                 "app.bsky.feed.getAuthorFeed",
                 &[
@@ -1254,28 +1644,17 @@ impl AppViewContextEnricher {
                 ],
             )
             .await
-            .map_or_else(|_| Vec::new(), |r| r.feed)
+            .map(|r| r.feed)
     }
 
-    async fn fetch_author_feed_signals(&self, interaction: &Interaction) -> AuthorActivitySignals {
+    fn compute_author_feed_signals(
+        interaction: &Interaction,
+        top_feed: &[serde_json::Value],
+        recent_feed: &[serde_json::Value],
+    ) -> AuthorActivitySignals {
         let mut signals = AuthorActivitySignals::default();
-        if !self.author_feed_context || !interaction.author_did.starts_with("did:") {
-            return signals;
-        }
-        let (top_feed, recent_feed) = tokio::join!(
-            self.fetch_author_feed(
-                &interaction.author_did,
-                "posts_no_replies",
-                AUTHOR_FEED_TOP_LIMIT
-            ),
-            self.fetch_author_feed(
-                &interaction.author_did,
-                "posts_with_replies",
-                AUTHOR_FEED_RECENT_LIMIT
-            ),
-        );
 
-        for item in &top_feed {
+        for item in top_feed {
             let item_urls = Self::extract_fundraiser_urls_from_feed_item(item);
             if !item_urls.is_empty() {
                 signals.profile_fundraiser_item_count += 1;
@@ -1300,7 +1679,7 @@ impl AppViewContextEnricher {
             0
         };
 
-        for item in &recent_feed {
+        for item in recent_feed {
             if item.get("reason").is_some_and(|v| !v.is_null()) {
                 continue;
             }
@@ -1405,45 +1784,42 @@ impl AppViewContextEnricher {
         signals.recent_distinct_reply_targets = distinct_targets.len();
         signals
     }
-}
 
-impl Default for AppViewContextEnricher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl ContextEnricher for AppViewContextEnricher {
-    async fn enrich(&self, interaction: &Interaction) -> EnrichedContext {
+    async fn enrich_inner(
+        &self,
+        interaction: &Interaction,
+        pds_provider: Option<&dyn PdsClientProvider>,
+    ) -> EnrichedContext {
+        let public = XrpcSource::Public(&self.client);
         let use_thread_for_parent = self.thread_context && interaction.parent_uri.is_some();
         let use_thread_for_standalone_quote = self.thread_context
             && interaction.parent_uri.is_none()
             && interaction.quote_uri.is_some();
+        let separate_quote_uri = if !use_thread_for_standalone_quote {
+            interaction.quote_uri.as_deref().filter(|q| {
+                !(use_thread_for_parent && interaction.parent_uri.as_deref() == Some(*q))
+            })
+        } else {
+            None
+        };
+        let fetch_feeds = self.author_feed_context && interaction.author_did.starts_with("did:");
 
-        let author_fut = self.fetch_author_profile(&interaction.author_did);
-        let target_fut = self.fetch_target_profile(&interaction.target_did);
+        let author_fut = self.fetch_author_profile_from(public, &interaction.author_did);
+        let target_fut = self.fetch_target_profile_from(public, &interaction.target_did);
         let parent_fut = async {
             if use_thread_for_parent {
-                None
+                Ok(None)
             } else if let Some(ref uri) = interaction.parent_uri {
-                self.fetch_parent_post(uri).await
+                self.fetch_parent_post_from(public, uri).await
             } else {
-                None
+                Ok(None)
             }
         };
         let quoted_fut = async {
-            if use_thread_for_standalone_quote {
-                None
-            } else if let Some(ref uri) = interaction.quote_uri {
-                if use_thread_for_parent && interaction.parent_uri.as_deref() == Some(uri.as_str())
-                {
-                    None
-                } else {
-                    self.fetch_parent_post(uri).await
-                }
+            if let Some(uri) = separate_quote_uri {
+                self.fetch_parent_post_from(public, uri).await
             } else {
-                None
+                Ok(None)
             }
         };
         let images_fut = async {
@@ -1454,52 +1830,43 @@ impl ContextEnricher for AppViewContextEnricher {
                 Vec::new()
             }
         };
-        let thread_fut = async {
-            match (
-                self.thread_context,
-                interaction.parent_uri.as_deref(),
-                interaction.quote_uri.as_deref(),
-            ) {
-                (true, Some(uri), _) => {
-                    self.fetch_thread_from_parent(uri, &interaction.author_did, &interaction.text)
-                        .await
-                }
-                (true, None, Some(quote_uri)) => {
-                    let result = self
-                        .fetch_thread_from_parent(
-                            quote_uri,
-                            &interaction.author_did,
-                            &interaction.text,
-                        )
-                        .await;
-                    let focal_post = result.focal_post.clone();
-                    if result.ancestors.len() > 1
-                        || !result.quotes.is_empty()
-                        || !result.embeds.is_empty()
-                        || !result.context_image_refs.is_empty()
-                    {
-                        result
-                    } else {
-                        ThreadFetchResult {
-                            focal_post,
-                            ..ThreadFetchResult::default()
-                        }
-                    }
-                }
-                _ => ThreadFetchResult::default(),
+        let thread_fut = self.fetch_thread_for_interaction(public, interaction);
+        let top_feed_fut = async {
+            if fetch_feeds {
+                self.fetch_author_feed_from(
+                    public,
+                    &interaction.author_did,
+                    "posts_no_replies",
+                    AUTHOR_FEED_TOP_LIMIT,
+                )
+                .await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let recent_feed_fut = async {
+            if fetch_feeds {
+                self.fetch_author_feed_from(
+                    public,
+                    &interaction.author_did,
+                    "posts_with_replies",
+                    AUTHOR_FEED_RECENT_LIMIT,
+                )
+                .await
+            } else {
+                Ok(Vec::new())
             }
         };
 
-        let author_signals_fut = self.fetch_author_feed_signals(interaction);
-
         let (
-            author,
-            target,
-            mut parent_post,
-            mut quoted_post,
+            author_res,
+            target_res,
+            parent_res,
+            quoted_res,
             images_base64,
-            thread_res,
-            mut author_signals,
+            thread_raw,
+            top_feed_res,
+            recent_feed_res,
         ) = tokio::join!(
             author_fut,
             target_fut,
@@ -1507,8 +1874,240 @@ impl ContextEnricher for AppViewContextEnricher {
             quoted_fut,
             images_fut,
             thread_fut,
-            author_signals_fut
+            top_feed_fut,
+            recent_feed_fut
         );
+
+        let (mut author, author_no_unauth) = match author_res {
+            Ok(Some((ctx, no_unauth))) => (Some(ctx), no_unauth),
+            _ => (None, false),
+        };
+        let mut target = target_res.ok().flatten();
+        let mut parent_post = parent_res.ok().flatten();
+        let mut quoted_post = quoted_res.ok().flatten();
+        let mut thread_res = thread_raw.unwrap_or_default();
+        let (mut top_feed, top_feed_err) = match top_feed_res {
+            Ok(items) => (items, false),
+            Err(_) => (Vec::new(), true),
+        };
+        let (mut recent_feed, recent_feed_err) = match recent_feed_res {
+            Ok(items) => (items, false),
+            Err(_) => (Vec::new(), true),
+        };
+
+        // Determine whether any enrichable field failed or appears restricted by `!no-unauthenticated`.
+        let mut need_author = author.is_none() && interaction.author_did.starts_with("did:");
+        let mut need_target = target.is_none() && interaction.target_did.starts_with("did:");
+        let mut need_thread = (use_thread_for_parent || use_thread_for_standalone_quote)
+            && ((thread_res.ancestors.is_empty() && thread_res.focal_post.is_none())
+                || thread_res.saw_no_unauthenticated);
+        let mut need_parent =
+            !use_thread_for_parent && interaction.parent_uri.is_some() && parent_post.is_none();
+        let mut need_quoted = separate_quote_uri.is_some() && quoted_post.is_none();
+        let author_restricted = author_no_unauth || need_author;
+        let mut need_top_feed =
+            fetch_feeds && (top_feed_err || (author_restricted && top_feed.is_empty()));
+        let mut need_recent_feed =
+            fetch_feeds && (recent_feed_err || (author_restricted && recent_feed.is_empty()));
+
+        if let Some(provider) = pds_provider {
+            if need_author
+                || need_target
+                || need_thread
+                || need_parent
+                || need_quoted
+                || need_top_feed
+                || need_recent_feed
+            {
+                if let Some(mut pds_client) = provider.resolve(&interaction.target_did).await {
+                    tracing::debug!(
+                        target = %interaction.target_did,
+                        author = %interaction.author_did,
+                        need_author,
+                        need_target,
+                        need_thread,
+                        need_parent,
+                        need_quoted,
+                        need_top_feed,
+                        need_recent_feed,
+                        "Falling back to tenant PDS-proxied AppView enrichment"
+                    );
+
+                    for attempt in 0..2 {
+                        let pds_src = XrpcSource::PdsProxy {
+                            client: &pds_client,
+                            ssrf_filter: &self.ssrf_filter,
+                        };
+
+                        let fb_author_fut = async {
+                            if need_author {
+                                self.fetch_author_profile_from(pds_src, &interaction.author_did)
+                                    .await
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let fb_target_fut = async {
+                            if need_target {
+                                self.fetch_target_profile_from(pds_src, &interaction.target_did)
+                                    .await
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let fb_parent_fut = async {
+                            if need_parent {
+                                if let Some(ref uri) = interaction.parent_uri {
+                                    self.fetch_parent_post_from(pds_src, uri).await
+                                } else {
+                                    Ok(None)
+                                }
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let fb_quoted_fut = async {
+                            if need_quoted {
+                                if let Some(uri) = separate_quote_uri {
+                                    self.fetch_parent_post_from(pds_src, uri).await
+                                } else {
+                                    Ok(None)
+                                }
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let fb_thread_fut = async {
+                            if need_thread {
+                                self.fetch_thread_for_interaction(pds_src, interaction)
+                                    .await
+                                    .map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let fb_top_fut = async {
+                            if need_top_feed {
+                                self.fetch_author_feed_from(
+                                    pds_src,
+                                    &interaction.author_did,
+                                    "posts_no_replies",
+                                    AUTHOR_FEED_TOP_LIMIT,
+                                )
+                                .await
+                                .map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        };
+                        let fb_recent_fut = async {
+                            if need_recent_feed {
+                                self.fetch_author_feed_from(
+                                    pds_src,
+                                    &interaction.author_did,
+                                    "posts_with_replies",
+                                    AUTHOR_FEED_RECENT_LIMIT,
+                                )
+                                .await
+                                .map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        };
+
+                        let (
+                            fb_author,
+                            fb_target,
+                            fb_parent,
+                            fb_quoted,
+                            fb_thread,
+                            fb_top,
+                            fb_recent,
+                        ) = tokio::join!(
+                            fb_author_fut,
+                            fb_target_fut,
+                            fb_parent_fut,
+                            fb_quoted_fut,
+                            fb_thread_fut,
+                            fb_top_fut,
+                            fb_recent_fut
+                        );
+
+                        let mut any_unauthorized = false;
+
+                        match fb_author {
+                            Ok(Some((ctx, _))) => {
+                                author = Some(ctx);
+                                need_author = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_author = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+                        match fb_target {
+                            Ok(Some(ctx)) => {
+                                target = Some(ctx);
+                                need_target = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_target = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+                        match fb_parent {
+                            Ok(Some(p)) => {
+                                parent_post = Some(p);
+                                need_parent = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_parent = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+                        match fb_quoted {
+                            Ok(Some(q)) => {
+                                quoted_post = Some(q);
+                                need_quoted = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_quoted = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+                        match fb_thread {
+                            Ok(Some(t)) => {
+                                if !t.ancestors.is_empty() || t.focal_post.is_some() {
+                                    thread_res = t;
+                                }
+                                need_thread = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_thread = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+                        match fb_top {
+                            Ok(Some(items)) => {
+                                top_feed = items;
+                                need_top_feed = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_top_feed = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+                        match fb_recent {
+                            Ok(Some(items)) => {
+                                recent_feed = items;
+                                need_recent_feed = false;
+                            }
+                            Ok(None) | Err(SourceError::Other) => need_recent_feed = false,
+                            Err(SourceError::Unauthorized) => any_unauthorized = true,
+                        }
+
+                        if any_unauthorized && attempt == 0 {
+                            if let Some(refreshed) = provider
+                                .refresh_after_401(&interaction.target_did, &pds_client)
+                                .await
+                            {
+                                pds_client = refreshed;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
 
         let derived_focal = thread_res.focal_post.or_else(|| {
             thread_res.ancestors.last().map(|a| ParentPostContext {
@@ -1529,6 +2128,12 @@ impl ContextEnricher for AppViewContextEnricher {
         } else if use_thread_for_standalone_quote {
             quoted_post = derived_focal;
         }
+
+        let mut author_signals = if fetch_feeds {
+            Self::compute_author_feed_signals(interaction, &top_feed, &recent_feed)
+        } else {
+            AuthorActivitySignals::default()
+        };
 
         let (reply_latency_ms, forged_tid) = compute_reply_timing_signals(interaction);
         author_signals.reply_latency_ms = reply_latency_ms;
@@ -1560,6 +2165,27 @@ impl ContextEnricher for AppViewContextEnricher {
             author_signals,
         }
     }
+}
+
+impl Default for AppViewContextEnricher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl ContextEnricher for AppViewContextEnricher {
+    async fn enrich(&self, interaction: &Interaction) -> EnrichedContext {
+        self.enrich_inner(interaction, None).await
+    }
+
+    async fn enrich_with_pds(
+        &self,
+        interaction: &Interaction,
+        pds_provider: &dyn PdsClientProvider,
+    ) -> EnrichedContext {
+        self.enrich_inner(interaction, Some(pds_provider)).await
+    }
 
     async fn resolve_handle(&self, handle: &str) -> Option<String> {
         self.resolve_handle(handle).await
@@ -1586,6 +2212,16 @@ impl ContextEnricher for AppViewContextEnricher {
             .await
     }
 
+    async fn check_actor_relationship_with_pds(
+        &self,
+        target_did: &str,
+        candidate_did: &str,
+        pds_provider: &dyn PdsClientProvider,
+    ) -> ActorRelationship {
+        self.fetch_actor_relationship_with_pds(target_did, candidate_did, pds_provider)
+            .await
+    }
+
     async fn fetch_post_engagements(
         &self,
         uris: &[String],
@@ -1593,7 +2229,27 @@ impl ContextEnricher for AppViewContextEnricher {
         self.fetch_post_engagements(uris).await
     }
 
+    async fn fetch_post_engagements_with_pds(
+        &self,
+        target_did: &str,
+        uris: &[String],
+        pds_provider: &dyn PdsClientProvider,
+    ) -> Vec<crate::dogpile::PostEngagementSnapshot> {
+        self.fetch_post_engagements_with_pds(target_did, uris, pds_provider)
+            .await
+    }
+
     async fn fetch_actor_followers_count(&self, did: &str) -> Option<u64> {
         self.fetch_actor_followers_count(did).await
+    }
+
+    async fn fetch_actor_followers_count_with_pds(
+        &self,
+        target_did: &str,
+        actor_did: &str,
+        pds_provider: &dyn PdsClientProvider,
+    ) -> Option<u64> {
+        self.fetch_actor_followers_count_with_pds(target_did, actor_did, pds_provider)
+            .await
     }
 }

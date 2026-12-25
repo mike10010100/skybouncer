@@ -211,6 +211,13 @@ impl SkybouncerEngine {
         }
     }
 
+    /// Returns a lazy [`crate::enricher::PdsClientProvider`] backed by this engine's tenant
+    /// registry and OAuth single-flight refresh pipeline for authenticated PDS-proxy fallback.
+    #[must_use]
+    pub(super) fn pds_provider(&self) -> EnginePdsProvider<'_> {
+        EnginePdsProvider(self)
+    }
+
     pub(crate) fn is_pds_auth_401_or_expired(err: &SkybouncerError) -> bool {
         match err {
             SkybouncerError::Auth(msg) => {
@@ -698,5 +705,96 @@ impl SkybouncerEngine {
             }
         }
         ProcessCommitResult::Ignored
+    }
+}
+
+/// Lazy [`crate::enricher::PdsClientProvider`] adapter resolving a protected tenant's
+/// authenticated [`PdsRepoClient`] on demand and performing single-flight OAuth token
+/// refreshes on HTTP 401 responses.
+pub(super) struct EnginePdsProvider<'a>(&'a SkybouncerEngine);
+
+#[async_trait::async_trait]
+impl crate::enricher::PdsClientProvider for EnginePdsProvider<'_> {
+    async fn resolve(&self, target_did: &str) -> Option<Arc<PdsRepoClient>> {
+        if self
+            .0
+            .tenant_registry
+            .is_reauth_required(target_did)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let client = self.0.resolve_pds_client_for(target_did).await.ok()?;
+        crate::enricher::is_usable_pds_client(&client, target_did).then_some(client)
+    }
+
+    async fn refresh_after_401(
+        &self,
+        target_did: &str,
+        failed_client: &Arc<PdsRepoClient>,
+    ) -> Option<Arc<PdsRepoClient>> {
+        let was_reauth_required = self
+            .0
+            .tenant_registry
+            .is_reauth_required(target_did)
+            .unwrap_or(false);
+        let oc = self.0.oauth_client.read().clone();
+        match self
+            .0
+            .tenant_registry
+            .force_refresh_pds_client(target_did, failed_client, oc.as_ref())
+            .await
+        {
+            Ok(Some(refreshed)) => {
+                crate::enricher::is_usable_pds_client(&refreshed, target_did).then_some(refreshed)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                self.0
+                    .notify_reauth_if_pending(target_did, was_reauth_required);
+                tracing::debug!(
+                    target = %target_did,
+                    error = %e,
+                    "OAuth token refresh failed during PDS-proxy enrichment fallback"
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+mod pds_provider_tests {
+    use super::*;
+    use crate::enricher::PdsClientProvider;
+
+    #[tokio::test]
+    async fn engine_pds_provider_skips_reauth_required_and_placeholder_clients() {
+        let did = "did:plc:reauth_skip_unit";
+        let cfg = SkybouncerConfig::new([did], RuleRubric::default());
+        let engine = SkybouncerEngine::builder(cfg)
+            .with_classifier(Arc::new(crate::classifier::MockClassifier::new(
+                crate::classifier::Verdict::permitted("ok"),
+            )))
+            .build()
+            .unwrap();
+
+        // Placeholder shadow client is rejected as non-usable.
+        assert!(engine.pds_provider().resolve(did).await.is_none());
+
+        // Enrolled tenant marked reauth_required is short-circuited before touching registry.
+        engine.enroll_tenant(Tenant::new(did)).unwrap();
+        engine.tenant_registry().mark_reauth_required(did).unwrap();
+        assert!(engine.pds_provider().resolve(did).await.is_none());
+
+        // refresh_after_401 returns None cleanly when tenant has no stored OAuth session.
+        let dummy =
+            Arc::new(PdsRepoClient::from_credentials("https://pds.example", did, "tok").unwrap());
+        assert!(engine
+            .pds_provider()
+            .refresh_after_401(did, &dummy)
+            .await
+            .is_none());
     }
 }

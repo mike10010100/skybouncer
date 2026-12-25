@@ -2350,3 +2350,1185 @@ async fn test_pr3_cdn_budget_cap_gif_webp_and_engagement_helpers() {
     assert_eq!(snaps.len(), 1);
     assert_eq!(snaps[0].like_count, 10);
 }
+
+// ============================================================================
+// Tenant PDS-Proxy Authenticated AppView Fallback Tests
+// ============================================================================
+
+#[derive(Clone)]
+struct MockPdsProvider {
+    initial: Option<std::sync::Arc<skybase::repo::PdsRepoClient>>,
+    refreshed: Option<std::sync::Arc<skybase::repo::PdsRepoClient>>,
+    resolve_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    refresh_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockPdsProvider {
+    fn new(
+        initial: Option<skybase::repo::PdsRepoClient>,
+        refreshed: Option<skybase::repo::PdsRepoClient>,
+    ) -> Self {
+        Self {
+            initial: initial.map(std::sync::Arc::new),
+            refreshed: refreshed.map(std::sync::Arc::new),
+            resolve_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn resolve_count(&self) -> usize {
+        self.resolve_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn refresh_count(&self) -> usize {
+        self.refresh_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl skybouncer::enricher::PdsClientProvider for MockPdsProvider {
+    async fn resolve(
+        &self,
+        _target_did: &str,
+    ) -> Option<std::sync::Arc<skybase::repo::PdsRepoClient>> {
+        self.resolve_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.initial.clone()
+    }
+
+    async fn refresh_after_401(
+        &self,
+        _target_did: &str,
+        _failed_client: &std::sync::Arc<skybase::repo::PdsRepoClient>,
+    ) -> Option<std::sync::Arc<skybase::repo::PdsRepoClient>> {
+        self.refresh_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.refreshed.clone()
+    }
+}
+
+fn mock_local_pds_client(endpoint: &str, did: &str, token: &str) -> skybase::repo::PdsRepoClient {
+    skybase::repo::PdsRepoClient::from_credentials(endpoint, did, token)
+        .unwrap()
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true))
+}
+
+#[tokio::test]
+async fn test_pds_proxy_fallback_skipped_on_public_happy_path() {
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let author_did = "did:plc:public_author";
+    let target_did = "did:plc:public_target";
+    let parent_uri = format!("at://{target_did}/app.bsky.feed.post/3root");
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", author_did))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": author_did,
+            "handle": "pub-author.bsky.social",
+            "description": "Normal public bio",
+            "followersCount": 120
+        })))
+        .mount(&public_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", target_did))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": target_did,
+            "handle": "pub-target.bsky.social",
+            "displayName": "Public Target"
+        })))
+        .mount(&public_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPostThread"))
+        .and(query_param("uri", &parent_uri))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "thread": {
+                "$type": "app.bsky.feed.defs#threadViewPost",
+                "post": {
+                    "uri": parent_uri,
+                    "cid": "bafyroot",
+                    "author": { "did": target_did },
+                    "record": { "text": "Hello world" }
+                }
+            }
+        })))
+        .mount(&public_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "feed": [] })))
+        .mount(&public_srv)
+        .await;
+
+    // PDS server must receive zero calls on the happy path.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&pds_srv)
+        .await;
+
+    let enricher = AppViewContextEnricher::with_endpoint(public_srv.uri())
+        .with_thread_context(true)
+        .with_author_feed_context(true)
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+    let provider = MockPdsProvider::new(
+        Some(mock_local_pds_client(&pds_srv.uri(), target_did, "tok")),
+        None,
+    );
+
+    let interaction = Interaction::new(
+        author_did,
+        target_did,
+        InteractionType::DirectReply,
+        format!("at://{author_did}/app.bsky.feed.post/3reply"),
+        "bafyreply",
+        "Nice post!",
+    )
+    .with_parent_uri(&parent_uri);
+
+    let ctx = enricher.enrich_with_pds(&interaction, &provider).await;
+    assert_eq!(provider.resolve_count(), 0);
+    assert_eq!(
+        ctx.author.as_ref().and_then(|a| a.handle.as_deref()),
+        Some("pub-author.bsky.social")
+    );
+    assert_eq!(
+        ctx.target.as_ref().and_then(|t| t.handle.as_deref()),
+        Some("pub-target.bsky.social")
+    );
+    assert_eq!(ctx.thread_ancestors.len(), 1);
+}
+
+#[tokio::test]
+async fn test_pds_proxy_fallback_recovers_suppressed_profile_feeds_and_thread() {
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let author_did = "did:plc:restricted_author";
+    let target_did = "did:plc:protected_alice";
+    let parent_uri = format!("at://{target_did}/app.bsky.feed.post/3focal");
+
+    // Public AppView suppresses profile, thread (#threadItemNoUnauthenticated), and author feeds.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPostThread"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "thread": {
+                "$type": "app.bsky.unspecced.defs#threadItemNoUnauthenticated",
+                "uri": parent_uri
+            }
+        })))
+        .mount(&public_srv)
+        .await;
+
+    // Tenant PDS serves authenticated AppView responses with DPoP header required.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", author_did))
+        .and(wiremock::matchers::header_exists("dpop"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": author_did,
+            "handle": "restricted.bsky.social",
+            "displayName": "Restricted Troll",
+            "description": "Donate at https://gofund.me/abc12345",
+            "followersCount": 14,
+            "labels": [{ "val": "!no-unauthenticated" }]
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", target_did))
+        .and(wiremock::matchers::header_exists("dpop"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": target_did,
+            "handle": "alice.bsky.social",
+            "displayName": "Alice"
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPostThread"))
+        .and(query_param("uri", &parent_uri))
+        .and(wiremock::matchers::header_exists("dpop"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "thread": {
+                "$type": "app.bsky.feed.defs#threadViewPost",
+                "post": {
+                    "uri": parent_uri,
+                    "cid": "bafyfocal",
+                    "author": { "did": target_did },
+                    "record": { "text": "Protected post body" }
+                }
+            }
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("filter", "posts_no_replies"))
+        .and(wiremock::matchers::header_exists("dpop"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "feed": [{
+                "post": {
+                    "author": { "did": author_did },
+                    "record": { "text": "Please donate https://ko-fi.com/scamfunnel" }
+                }
+            }]
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("filter", "posts_with_replies"))
+        .and(wiremock::matchers::header_exists("dpop"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "feed": [
+                {
+                    "post": {
+                        "uri": format!("at://{author_did}/app.bsky.feed.post/r1"),
+                        "author": { "did": author_did },
+                        "indexedAt": "2026-12-25T15:00:00Z",
+                        "record": {
+                            "text": "Please check my bio link",
+                            "reply": { "parent": { "uri": "at://did:plc:u1/app.bsky.feed.post/p1" } }
+                        }
+                    }
+                },
+                {
+                    "post": {
+                        "uri": format!("at://{author_did}/app.bsky.feed.post/r2"),
+                        "author": { "did": author_did },
+                        "indexedAt": "2026-12-25T15:01:00Z",
+                        "record": {
+                            "text": "Please check my bio link",
+                            "reply": { "parent": { "uri": "at://did:plc:u2/app.bsky.feed.post/p2" } }
+                        }
+                    }
+                }
+            ]
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    let enricher = AppViewContextEnricher::with_endpoint(public_srv.uri())
+        .with_thread_context(true)
+        .with_author_feed_context(true)
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+    let provider = MockPdsProvider::new(
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "live-tok",
+        )),
+        None,
+    );
+
+    let interaction = Interaction::new(
+        author_did,
+        target_did,
+        InteractionType::DirectReply,
+        format!("at://{author_did}/app.bsky.feed.post/3reply"),
+        "bafyreply",
+        "Check my pinned post",
+    )
+    .with_parent_uri(&parent_uri);
+
+    let ctx = enricher.enrich_with_pds(&interaction, &provider).await;
+    assert_eq!(provider.resolve_count(), 1);
+    assert_eq!(
+        ctx.author.as_ref().and_then(|a| a.handle.as_deref()),
+        Some("restricted.bsky.social")
+    );
+    assert_eq!(
+        ctx.target.as_ref().and_then(|t| t.handle.as_deref()),
+        Some("alice.bsky.social")
+    );
+    assert_eq!(
+        ctx.parent_post.as_ref().map(|p| p.text.as_str()),
+        Some("Protected post body")
+    );
+    let signals = ctx
+        .author_signals
+        .expect("author signals recovered via PDS");
+    assert!(signals
+        .profile_fundraiser_urls
+        .iter()
+        .any(|u| u.contains("gofund.me")));
+    assert!(signals
+        .profile_fundraiser_urls
+        .iter()
+        .any(|u| u.contains("ko-fi.com")));
+    assert_eq!(signals.repeated_reply_template_count, 2);
+}
+
+#[tokio::test]
+async fn test_pds_proxy_fallback_triggers_on_no_unauthenticated_label_with_empty_public_feeds() {
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let author_did = "did:plc:labeled_unauth";
+    let target_did = "did:plc:protected_bob";
+
+    // Public AppView returns profile WITH `!no-unauthenticated` label, but empty feeds.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", author_did))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": author_did,
+            "handle": "labeled.bsky.social",
+            "labels": [{ "val": "!no-unauthenticated" }]
+        })))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", target_did))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": target_did,
+            "handle": "bob.bsky.social"
+        })))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "feed": [] })))
+        .mount(&public_srv)
+        .await;
+
+    // PDS should NOT be queried for getProfile (already succeeded), ONLY for getAuthorFeed!
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("filter", "posts_no_replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "feed": [{
+                "post": {
+                    "author": { "did": author_did },
+                    "record": { "text": "Support at https://gofund.me/labelonly123" }
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("filter", "posts_with_replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "feed": [] })))
+        .expect(1)
+        .mount(&pds_srv)
+        .await;
+
+    let enricher = AppViewContextEnricher::with_endpoint(public_srv.uri())
+        .with_author_feed_context(true)
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+    let provider = MockPdsProvider::new(
+        Some(mock_local_pds_client(&pds_srv.uri(), target_did, "tok")),
+        None,
+    );
+
+    let inter = Interaction::new(
+        author_did,
+        target_did,
+        InteractionType::Mention,
+        format!("at://{author_did}/app.bsky.feed.post/3m"),
+        "bafym",
+        "Hey @bob",
+    );
+
+    let ctx = enricher.enrich_with_pds(&inter, &provider).await;
+    assert_eq!(provider.resolve_count(), 1);
+    let signals = ctx.author_signals.expect("fundraiser recovered from PDS");
+    assert!(signals
+        .profile_fundraiser_urls
+        .iter()
+        .any(|u| u.contains("gofund.me/labelonly123")));
+}
+
+#[tokio::test]
+async fn test_pds_proxy_fallback_recovers_parent_and_quote_without_thread_context() {
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let author_did = "did:plc:auth_nothread";
+    let target_did = "did:plc:targ_nothread";
+    let parent_uri = format!("at://{target_did}/app.bsky.feed.post/p1");
+    let quote_uri = format!("at://{target_did}/app.bsky.feed.post/q1");
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": target_did,
+            "handle": "ok.bsky.social"
+        })))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&public_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .and(query_param("uris", &parent_uri))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "posts": [{
+                "author": { "did": target_did },
+                "record": { "text": "Parent via PDS" },
+                "cid": "bafyparent"
+            }]
+        })))
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .and(query_param("uris", &quote_uri))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "posts": [{
+                "author": { "did": target_did },
+                "record": { "text": "Quoted via PDS" },
+                "cid": "bafyquote"
+            }]
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    let enricher = AppViewContextEnricher::with_endpoint(public_srv.uri())
+        .with_thread_context(false)
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+    let provider = MockPdsProvider::new(
+        Some(mock_local_pds_client(&pds_srv.uri(), target_did, "tok")),
+        None,
+    );
+
+    let inter = Interaction::new(
+        author_did,
+        target_did,
+        InteractionType::DirectReply,
+        format!("at://{author_did}/app.bsky.feed.post/r1"),
+        "bafyr1",
+        "Reply quoting you",
+    )
+    .with_parent_uri(&parent_uri)
+    .with_quote_uri(&quote_uri);
+
+    let ctx = enricher.enrich_with_pds(&inter, &provider).await;
+    assert_eq!(
+        ctx.parent_post.as_ref().map(|p| p.text.as_str()),
+        Some("Parent via PDS")
+    );
+    assert_eq!(
+        ctx.quoted_post.as_ref().map(|q| q.text.as_str()),
+        Some("Quoted via PDS")
+    );
+}
+
+#[tokio::test]
+async fn test_pds_proxy_fallback_refreshes_once_on_401_across_all_methods() {
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let target_did = "did:plc:refresh_target";
+    let author_did = "did:plc:refresh_author";
+    let post_uri = format!("at://{author_did}/app.bsky.feed.post/p401");
+
+    // Public AppView fails everything.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&public_srv)
+        .await;
+
+    // PDS rejects stale token with 401 and accepts fresh token with 200.
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP stale_tok",
+        ))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error": "InvalidToken", "message": "expired"})),
+        )
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP fresh_tok",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": author_did,
+            "handle": "refreshed.bsky.social",
+            "followersCount": 777
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.graph.getRelationships"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP fresh_tok",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "actor": target_did,
+            "relationships": [{
+                "did": author_did,
+                "blocking": format!("at://{target_did}/app.bsky.graph.block/rk401")
+            }]
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP fresh_tok",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "posts": [{
+                "uri": post_uri,
+                "author": { "did": author_did, "handle": "refreshed.bsky.social" },
+                "record": { "text": "Post after refresh" },
+                "likeCount": 55
+            }]
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    let enricher = AppViewContextEnricher::with_endpoint(public_srv.uri())
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+
+    // 1. enrich_with_pds
+    let prov1 = MockPdsProvider::new(
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "stale_tok",
+        )),
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "fresh_tok",
+        )),
+    );
+    let inter = Interaction::new(
+        author_did,
+        target_did,
+        InteractionType::Mention,
+        &post_uri,
+        "bafy401",
+        "hi",
+    );
+    let ctx = enricher.enrich_with_pds(&inter, &prov1).await;
+    assert_eq!(prov1.refresh_count(), 1);
+    assert_eq!(
+        ctx.author.as_ref().and_then(|a| a.handle.as_deref()),
+        Some("refreshed.bsky.social")
+    );
+
+    // 2. check_actor_relationship_with_pds
+    let prov2 = MockPdsProvider::new(
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "stale_tok",
+        )),
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "fresh_tok",
+        )),
+    );
+    let rel = enricher
+        .check_actor_relationship_with_pds(target_did, author_did, &prov2)
+        .await;
+    assert_eq!(prov2.refresh_count(), 1);
+    assert!(rel.target_blocks_candidate);
+    assert_eq!(rel.block_rkey.as_deref(), Some("rk401"));
+
+    // 3. fetch_post_engagements_with_pds
+    let prov3 = MockPdsProvider::new(
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "stale_tok",
+        )),
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "fresh_tok",
+        )),
+    );
+    let snaps = enricher
+        .fetch_post_engagements_with_pds(target_did, std::slice::from_ref(&post_uri), &prov3)
+        .await;
+    assert_eq!(prov3.refresh_count(), 1);
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].like_count, 55);
+
+    // 4. fetch_actor_followers_count_with_pds
+    let prov4 = MockPdsProvider::new(
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "stale_tok",
+        )),
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "fresh_tok",
+        )),
+    );
+    let followers = enricher
+        .fetch_actor_followers_count_with_pds(target_did, author_did, &prov4)
+        .await;
+    assert_eq!(prov4.refresh_count(), 1);
+    assert_eq!(followers, Some(777));
+
+    // 5. Graceful degradation when refresh returns None
+    let prov_none = MockPdsProvider::new(
+        Some(mock_local_pds_client(
+            &pds_srv.uri(),
+            target_did,
+            "stale_tok",
+        )),
+        None,
+    );
+    assert_eq!(
+        enricher
+            .fetch_actor_followers_count_with_pds(target_did, author_did, &prov_none)
+            .await,
+        None
+    );
+    assert_eq!(prov_none.refresh_count(), 1);
+}
+
+#[tokio::test]
+async fn test_pds_proxy_fallback_engagements_fetches_only_missing_uris() {
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let target_did = "did:plc:storm_target";
+    let uri_public = format!("at://{target_did}/app.bsky.feed.post/pub1");
+    let uri_missing = "at://did:plc:unauth_catalyst/app.bsky.feed.post/qt1".to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "posts": [{
+                "uri": uri_public,
+                "author": { "did": target_did, "handle": "alice.bsky.social" },
+                "record": { "text": "Focal" },
+                "likeCount": 12
+            }]
+        })))
+        .mount(&public_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .and(query_param("uris", &uri_missing))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "posts": [{
+                "uri": uri_missing,
+                "author": { "did": "did:plc:unauth_catalyst", "handle": "dunker.bsky.social" },
+                "record": { "text": "Ratio this" },
+                "likeCount": 900
+            }]
+        })))
+        .expect(1)
+        .mount(&pds_srv)
+        .await;
+
+    let enricher = AppViewContextEnricher::with_endpoint(public_srv.uri())
+        .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true));
+    let provider = MockPdsProvider::new(
+        Some(mock_local_pds_client(&pds_srv.uri(), target_did, "tok")),
+        None,
+    );
+
+    let snaps = enricher
+        .fetch_post_engagements_with_pds(
+            target_did,
+            &[uri_public.clone(), uri_missing.clone()],
+            &provider,
+        )
+        .await;
+    assert_eq!(snaps.len(), 2);
+    assert!(snaps
+        .iter()
+        .any(|s| s.uri == uri_public && s.like_count == 12));
+    assert!(snaps
+        .iter()
+        .any(|s| s.uri == uri_missing && s.like_count == 900));
+}
+
+#[tokio::test]
+async fn test_engine_end_to_end_tenant_pds_proxy_fallback_enriches_and_bounces() {
+    use skybouncer::classifier::{Classifier, RuleRubric, Sensitivity, Verdict, ViolationCategory};
+    use skybouncer::engine::{InteractionOutcome, SkybouncerConfig, SkybouncerEngine};
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureContextClassifier {
+        captured: Arc<Mutex<Option<skybouncer::enricher::EnrichedContext>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Classifier for CaptureContextClassifier {
+        async fn classify(
+            &self,
+            interaction: &Interaction,
+        ) -> Result<Verdict, skybouncer::SkybouncerError> {
+            self.classify_with_rubric(interaction, None).await
+        }
+
+        async fn classify_with_rubric(
+            &self,
+            interaction: &Interaction,
+            _rubric: Option<&RuleRubric>,
+        ) -> Result<Verdict, skybouncer::SkybouncerError> {
+            *self.captured.lock().unwrap() = interaction.enriched_context.clone();
+            Ok(Verdict::violation(
+                ViolationCategory::Spam,
+                0.96,
+                "Fundraiser spam verified via tenant PDS fallback",
+            ))
+        }
+
+        fn model_name(&self) -> &str {
+            "capture-mock"
+        }
+    }
+
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let target_did = "did:plc:alice_e2e";
+    let author_did = "did:plc:scammer_unauth";
+
+    // Public AppView fails relationship/profile/feed lookups for restricted actor.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.graph.getRelationships"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&public_srv)
+        .await;
+
+    // Tenant PDS handles proxied AppView reads AND sovereign modlist writes!
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.graph.getRelationships"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "actor": target_did,
+            "relationships": [{ "did": author_did }]
+        })))
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", author_did))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": author_did,
+            "handle": "scammer-unauth.bsky.social",
+            "description": "Urgent crypto giveaway https://gofund.me/e2efallback",
+            "followersCount": 3
+        })))
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", target_did))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "did": target_did,
+            "handle": "alice.bsky.social"
+        })))
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "feed": [] })))
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.listRecords"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "records": [] })))
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{target_did}/app.bsky.graph.list/3list1"),
+            "cid": "bafylist1"
+        })))
+        .up_to_n_times(1)
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{target_did}/app.bsky.graph.listitem/3item1"),
+            "cid": "bafyitem1"
+        })))
+        .mount(&pds_srv)
+        .await;
+
+    let captured = Arc::new(Mutex::new(None));
+    let classifier = Arc::new(CaptureContextClassifier {
+        captured: Arc::clone(&captured),
+    });
+    let enricher = Arc::new(
+        AppViewContextEnricher::with_endpoint(public_srv.uri())
+            .with_author_feed_context(true)
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true)),
+    );
+    let pds_client = Arc::new(mock_local_pds_client(
+        &pds_srv.uri(),
+        target_did,
+        "real_tenant_token",
+    ));
+
+    let cfg = SkybouncerConfig::new(
+        [target_did],
+        RuleRubric::new("Block spam", Sensitivity::Medium),
+    );
+    let engine = SkybouncerEngine::builder(cfg)
+        .with_classifier(classifier)
+        .with_enricher(enricher)
+        .with_pds_client(pds_client)
+        .build()
+        .unwrap();
+
+    let inter = Interaction::new(
+        author_did,
+        target_did,
+        InteractionType::Mention,
+        format!("at://{author_did}/app.bsky.feed.post/3e2e"),
+        "bafye2e",
+        "Hey @alice check my link",
+    );
+
+    let outcome = engine.process_interaction(inter).await.unwrap();
+    assert!(
+        matches!(outcome, InteractionOutcome::Bounced { .. }),
+        "expected Bounced outcome, got {outcome:?}"
+    );
+
+    let ctx = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("classifier received enriched context recovered via tenant PDS proxy");
+    assert_eq!(
+        ctx.author.as_ref().and_then(|a| a.handle.as_deref()),
+        Some("scammer-unauth.bsky.social")
+    );
+    assert!(ctx.author_signals.as_ref().is_some_and(|s| s
+        .profile_fundraiser_urls
+        .iter()
+        .any(|u| u.contains("gofund.me"))));
+}
+
+#[tokio::test]
+async fn test_engine_pds_provider_oauth_401_refresh_and_reauth_required_handling() {
+    use skyauth::client::{AtprotoOAuthClient, OAuthClientMetadata};
+    use skyauth::dpop::DPoPKey;
+    use skyauth::session::OAuthSession;
+    use skybouncer::classifier::{Classifier, RuleRubric, Sensitivity, Verdict};
+    use skybouncer::engine::{SkybouncerConfig, SkybouncerEngine};
+    use skybouncer::tenant::Tenant;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureClassifier {
+        captured: Arc<Mutex<Option<skybouncer::enricher::EnrichedContext>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Classifier for CaptureClassifier {
+        async fn classify(
+            &self,
+            interaction: &Interaction,
+        ) -> Result<Verdict, skybouncer::SkybouncerError> {
+            self.classify_with_rubric(interaction, None).await
+        }
+
+        async fn classify_with_rubric(
+            &self,
+            interaction: &Interaction,
+            _rubric: Option<&RuleRubric>,
+        ) -> Result<Verdict, skybouncer::SkybouncerError> {
+            *self.captured.lock().unwrap() = interaction.enriched_context.clone();
+            Ok(Verdict::permitted("Captured"))
+        }
+
+        fn model_name(&self) -> &str {
+            "capture-oauth-mock"
+        }
+    }
+
+    // 1. Enrolled OAuth tenant gets 401 on initial PDS-proxy read -> refreshes token -> retries & recovers context.
+    let public_srv = MockServer::start().await;
+    let pds_srv = MockServer::start().await;
+    let alice = "did:plc:alice_oauth_pds_fb";
+    let author = "did:plc:unauth_author_oauth";
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.graph.getRelationships"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "actor": alice,
+            "relationships": [{ "did": author }]
+        })))
+        .mount(&public_srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("dpop-nonce", "nonce-refreshed")
+                .insert_header("content-type", "application/json")
+                .set_body_json(json!({
+                    "access_token": "at_fresh_pds_fb",
+                    "token_type": "DPoP",
+                    "expires_in": 3600,
+                    "refresh_token": "rt_fresh_pds_fb",
+                    "scope": "atproto transition:generic",
+                    "sub": alice
+                })),
+        )
+        .expect(1)
+        .mount(&pds_srv)
+        .await;
+
+    let profile_hits = Arc::new(AtomicUsize::new(0));
+    let profile_hits_ref = Arc::clone(&profile_hits);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", author))
+        .respond_with(move |req: &wiremock::Request| {
+            profile_hits_ref.fetch_add(1, Ordering::SeqCst);
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "DPoP at_fresh_pds_fb" {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "did": author,
+                    "handle": "recovered-oauth.bsky.social",
+                    "followersCount": 77
+                }))
+            } else {
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"error": "ExpiredToken", "message": "stale"}))
+            }
+        })
+        .mount(&pds_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", alice))
+        .respond_with(move |req: &wiremock::Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "DPoP at_fresh_pds_fb" {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "did": alice,
+                    "handle": "alice.bsky.social"
+                }))
+            } else {
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"error": "ExpiredToken", "message": "stale"}))
+            }
+        })
+        .mount(&pds_srv)
+        .await;
+
+    let oauth_client = Arc::new(
+        AtprotoOAuthClient::builder()
+            .client_metadata(OAuthClientMetadata::new(
+                "http://127.0.0.1:3000/oauth/client-metadata.json",
+                "http://127.0.0.1:3000/oauth/callback",
+            ))
+            .allow_insecure_localhost(true)
+            .build()
+            .unwrap(),
+    );
+    let captured = Arc::new(Mutex::new(None));
+    let enricher = Arc::new(
+        AppViewContextEnricher::with_endpoint(public_srv.uri())
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true)),
+    );
+    let engine = SkybouncerEngine::builder(SkybouncerConfig::new(
+        [alice],
+        RuleRubric::new("Block spam", Sensitivity::Medium),
+    ))
+    .with_classifier(Arc::new(CaptureClassifier {
+        captured: Arc::clone(&captured),
+    }))
+    .with_enricher(enricher)
+    .with_oauth_client(oauth_client)
+    .build()
+    .unwrap();
+
+    let session = OAuthSession::new(
+        alice,
+        "at_stale_pds_fb",
+        Some("rt_stale_pds_fb".to_string()),
+        "DPoP",
+        Some("atproto transition:generic".to_string()),
+        Some(3600),
+        DPoPKey::generate(),
+        Some(pds_srv.uri()),
+        Some(pds_srv.uri()),
+        Some(format!("{}/oauth/token", pds_srv.uri())),
+    )
+    .unwrap();
+    engine
+        .enroll_tenant(Tenant::new(alice).with_session(session))
+        .unwrap();
+
+    let inter = Interaction::new(
+        author,
+        alice,
+        InteractionType::Mention,
+        format!("at://{author}/app.bsky.feed.post/3oauth1"),
+        "bafyoauth1",
+        "Hi @alice",
+    );
+    let outcome = engine.process_interaction(inter).await.unwrap();
+    let hits = profile_hits.load(Ordering::SeqCst);
+    let ctx = captured.lock().unwrap().clone().unwrap_or_else(|| {
+        panic!("context not captured; outcome={outcome:?}, profile_hits={hits}")
+    });
+    assert_eq!(
+        ctx.author.as_ref().and_then(|a| a.handle.as_deref()),
+        Some("recovered-oauth.bsky.social")
+    );
+    assert_eq!(profile_hits.load(Ordering::SeqCst), 2);
+
+    // 2. Refresh failure (invalid_grant) marks reauth_required, notifies listener, and degrades gracefully.
+    let pds_fail = MockServer::start().await;
+    let bob = "did:plc:bob_oauth_pds_fail";
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.graph.getRelationships"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "actor": bob,
+            "relationships": [{ "did": author }]
+        })))
+        .mount(&public_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error": "InvalidToken", "message": "revoked"})),
+        )
+        .mount(&pds_fail)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Refresh token revoked"
+        })))
+        .mount(&pds_fail)
+        .await;
+
+    let oauth_client2 = Arc::new(
+        AtprotoOAuthClient::builder()
+            .client_metadata(OAuthClientMetadata::new(
+                "http://127.0.0.1:3000/oauth/client-metadata.json",
+                "http://127.0.0.1:3000/oauth/callback",
+            ))
+            .allow_insecure_localhost(true)
+            .build()
+            .unwrap(),
+    );
+    let captured2 = Arc::new(Mutex::new(None));
+    let engine2 = SkybouncerEngine::builder(SkybouncerConfig::new(
+        [bob],
+        RuleRubric::new("Block spam", Sensitivity::Medium),
+    ))
+    .with_classifier(Arc::new(CaptureClassifier {
+        captured: Arc::clone(&captured2),
+    }))
+    .with_enricher(Arc::new(
+        AppViewContextEnricher::with_endpoint(public_srv.uri())
+            .with_ssrf_filter(skyauth::ssrf::SsrfFilter::new(true)),
+    ))
+    .with_oauth_client(oauth_client2)
+    .build()
+    .unwrap();
+    let mut reauth_rx = engine2.subscribe_reauth_alerts();
+    let bob_session = OAuthSession::new(
+        bob,
+        "at_revoked_bob",
+        Some("rt_revoked_bob".to_string()),
+        "DPoP",
+        Some("atproto transition:generic".to_string()),
+        Some(3600),
+        DPoPKey::generate(),
+        Some(pds_fail.uri()),
+        Some(pds_fail.uri()),
+        Some(format!("{}/oauth/token", pds_fail.uri())),
+    )
+    .unwrap();
+    engine2
+        .enroll_tenant(Tenant::new(bob).with_session(bob_session))
+        .unwrap();
+
+    let inter2 = Interaction::new(
+        author,
+        bob,
+        InteractionType::Mention,
+        format!("at://{author}/app.bsky.feed.post/3oauth2"),
+        "bafyoauth2",
+        "Hi @bob",
+    );
+    engine2.process_interaction(inter2).await.unwrap();
+    assert!(engine2.tenant_registry().is_reauth_required(bob).unwrap());
+    let notif = reauth_rx.try_recv().expect("reauth notification emitted");
+    assert_eq!(notif.target_did, bob);
+    assert!(engine2.is_tenant_paused(bob));
+}
