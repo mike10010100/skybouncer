@@ -165,13 +165,23 @@ impl HeuristicClassifier {
     /// checks and compiled text regex rules.
     #[must_use]
     pub fn evaluate(&self, interaction: &Interaction) -> Verdict {
-        if self.check_structural_anomalies && interaction.is_self_referencing_reply() {
-            return Verdict::Violation {
-                category: ViolationCategory::Spam,
-                confidence: 1.0,
-                reason: "Structural anomaly: self-referencing reply record (reply parent/root points to own post URI)"
-                    .to_string(),
-            };
+        if self.check_structural_anomalies {
+            if interaction.is_self_referencing_reply() {
+                return Verdict::Violation {
+                    category: ViolationCategory::Spam,
+                    confidence: 1.0,
+                    reason: "Structural anomaly: self-referencing reply record (reply parent/root points to own post URI)"
+                        .to_string(),
+                };
+            }
+            if interaction.has_forged_reply_collection() {
+                return Verdict::Violation {
+                    category: ViolationCategory::Spam,
+                    confidence: 1.0,
+                    reason: "Structural anomaly: forged non-post collection NSID in reply parent/root URI"
+                        .to_string(),
+                };
+            }
         }
         self.evaluate_text(&interaction.text)
     }

@@ -1072,6 +1072,62 @@ fn test_heuristic_self_referencing_reply_structural_anomaly() {
     .with_root_uri(own_uri);
     assert!(classifier.evaluate(&root_only_quote).is_violation());
 
+    // Cross-collection self-referencing reply (spoofed NSID like block.shadow.feed.post with own rkey)
+    let spoofed_self_ref = Interaction::new(
+        "did:plc:bot123",
+        "did:plc:victim",
+        InteractionType::Mention,
+        own_uri,
+        "bafyreitestcid",
+        "Please lend your heart a second, @victim.bsky.social",
+    )
+    .with_parent_uri("at://did:plc:bot123/block.shadow.feed.post/3n4lajvzgpk6j")
+    .with_root_uri("at://did:plc:bot123/block.shadow.feed.post/3n4lajvzgpk6j");
+    match classifier.evaluate(&spoofed_self_ref) {
+        Verdict::Violation {
+            category,
+            confidence,
+            reason,
+        } => {
+            assert_eq!(category, ViolationCategory::Spam);
+            assert!((confidence - 1.0).abs() < f64::EPSILON);
+            assert!(
+                reason.contains("self-referencing reply"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("Expected Spam violation for cross-collection self-ref, got {other:?}"),
+    }
+    assert!(!empty.evaluate(&spoofed_self_ref).is_violation());
+
+    // Forged non-post collection NSID with distinct rkey also triggers instant Spam 1.0
+    let forged_collection = Interaction::new(
+        "did:plc:bot123",
+        "did:plc:victim",
+        InteractionType::Mention,
+        own_uri,
+        "bafyreitestcid",
+        "Please pause a second, @victim.bsky.social",
+    )
+    .with_parent_uri("at://did:plc:bot123/prefix.domain.feed.post/3n4lajvzgpk6a")
+    .with_root_uri("at://did:plc:bot123/prefix.domain.feed.post/3n4lajvzgpk6a");
+    match classifier.evaluate(&forged_collection) {
+        Verdict::Violation {
+            category,
+            confidence,
+            reason,
+        } => {
+            assert_eq!(category, ViolationCategory::Spam);
+            assert!((confidence - 1.0).abs() < f64::EPSILON);
+            assert!(
+                reason.contains("forged non-post collection"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("Expected Spam violation for forged reply collection, got {other:?}"),
+    }
+    assert!(!empty.evaluate(&forged_collection).is_violation());
+
     // Legitimate self-thread (same author DID, different rkey) MUST NOT trigger
     let legit_self_thread = Interaction::new(
         "did:plc:bot123",
