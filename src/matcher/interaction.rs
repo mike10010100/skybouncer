@@ -189,21 +189,54 @@ impl Interaction {
     }
 
     /// Returns `true` if this post's reply reference (`parent_uri` or `root_uri`) points back
-    /// to the post's own AT-URI (`post_uri`).
+    /// to the post itself — either via exact AT-URI equality or by matching the post's own
+    /// `(authority, rkey)` pair under a spoofed collection NSID (e.g. `net.altx.feed.post` or
+    /// randomized `<word>.<word>.feed.post` reply collections).
     ///
     /// In ATProto, a post's CID is computed over its record body including `reply.{parent,root}`,
     /// so a legitimately constructed post cannot reference itself with a valid CID. Automated
-    /// mention-spam bots exploit missing PDS self-reference checks to file mass-mention posts
-    /// under Replies (keeping their profile's main Posts tab clean) while bypassing target
-    /// threadgates and triggering parent-chain cycles in thread views.
+    /// mention-spam bots exploit missing PDS self-reference checks (and forged collection NSIDs)
+    /// to file mass-mention posts under Replies (keeping their profile's main Posts tab clean)
+    /// while bypassing target threadgates and exact-URI self-reference checks.
     #[must_use]
     pub fn is_self_referencing_reply(&self) -> bool {
         let own = self.post_uri.trim();
         if own.is_empty() {
             return false;
         }
-        self.parent_uri.as_deref().map(str::trim) == Some(own)
-            || self.root_uri.as_deref().map(str::trim) == Some(own)
+        let own_parts = parse_at_uri_parts(own);
+        let matches_self = |uri: &str| {
+            let trimmed = uri.trim();
+            if trimmed == own {
+                return true;
+            }
+            if let (Some((own_auth, _, own_rkey)), Some((ref_auth, _, ref_rkey))) =
+                (own_parts, parse_at_uri_parts(trimmed))
+            {
+                return ref_auth == own_auth && ref_rkey == own_rkey;
+            }
+            false
+        };
+        self.parent_uri.as_deref().is_some_and(matches_self)
+            || self.root_uri.as_deref().is_some_and(matches_self)
+    }
+
+    /// Returns `true` if `parent_uri` or `root_uri` is a syntactically valid AT-URI whose
+    /// collection NSID is not `app.bsky.feed.post`.
+    ///
+    /// Legitimate Bluesky post replies (`app.bsky.feed.post#replyRef`) exclusively reference
+    /// `app.bsky.feed.post` records. Mention-spam botnets forge non-post collection NSIDs (such
+    /// as `net.altx.feed.post` or per-post randomized `<word>.<word>.feed.post` strings) to hide
+    /// mention blasts under Replies while evading exact-URI self-reference or parent-post filters.
+    /// Empty or non-AT-URI references return `false`.
+    #[must_use]
+    pub fn has_forged_reply_collection(&self) -> bool {
+        const POST_COLLECTION: &str = "app.bsky.feed.post";
+        let is_forged = |uri: &str| {
+            parse_at_uri_parts(uri).is_some_and(|(_, collection, _)| collection != POST_COLLECTION)
+        };
+        self.parent_uri.as_deref().is_some_and(is_forged)
+            || self.root_uri.as_deref().is_some_and(is_forged)
     }
 
     /// Attaches enriched context to this interaction.
@@ -255,6 +288,19 @@ impl Interaction {
 }
 
 pub use skybase::repo::{extract_did_for_collection, extract_did_from_at_uri};
+
+/// Splits a canonical `at://<authority>/<collection>/<rkey>` URI into its 3 non-empty components.
+fn parse_at_uri_parts(uri: &str) -> Option<(&str, &str, &str)> {
+    let rest = uri.trim().strip_prefix("at://")?;
+    let mut parts = rest.split('/');
+    let authority = parts.next()?;
+    let collection = parts.next()?;
+    let rkey = parts.next()?;
+    if parts.next().is_some() || authority.is_empty() || collection.is_empty() || rkey.is_empty() {
+        return None;
+    }
+    Some((authority, collection, rkey))
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
@@ -410,5 +456,84 @@ mod tests {
         .with_parent_uri("")
         .with_root_uri("");
         assert!(!empty_uri.is_self_referencing_reply());
+        assert!(!empty_uri.has_forged_reply_collection());
+    }
+
+    #[test]
+    fn test_cross_collection_self_ref_and_forged_reply_collection() {
+        let own = "at://did:plc:bot123/app.bsky.feed.post/3n5jvodggo62y";
+        let spoofed_random = "at://did:plc:bot123/block.shadow.feed.post/3n5jvodggo62y";
+        let spoofed_static = "at://did:plc:bot123/net.altx.feed.post/3n5jvodggo62y";
+        let forged_other_rkey = "at://did:plc:bot123/prefix.domain.feed.post/3n5jother9999";
+        let legit_prior = "at://did:plc:bot123/app.bsky.feed.post/3n5jprior0000";
+
+        // Randomized fake collection NSID with same (did, rkey) triggers BOTH checks
+        let randomized = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Please lend your heart a second, @victim",
+        )
+        .with_parent_uri(spoofed_random)
+        .with_root_uri(spoofed_random);
+        assert!(randomized.is_self_referencing_reply());
+        assert!(randomized.has_forged_reply_collection());
+
+        // Static fake collection NSID (v2.17 net.altx.feed.post) on root-only also triggers
+        let static_root_only = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Please read @victim",
+        )
+        .with_parent_uri(legit_prior)
+        .with_root_uri(spoofed_static);
+        assert!(static_root_only.is_self_referencing_reply());
+        assert!(static_root_only.has_forged_reply_collection());
+
+        // Forged non-post collection with DISTINCT rkey: not self-ref, but forged collection!
+        let forged_distinct = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Please read @victim",
+        )
+        .with_parent_uri(forged_other_rkey)
+        .with_root_uri(forged_other_rkey);
+        assert!(!forged_distinct.is_self_referencing_reply());
+        assert!(forged_distinct.has_forged_reply_collection());
+
+        // Legitimate app.bsky.feed.post self-thread and malformed URIs MUST NOT trigger
+        let legit = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Continuing thread @victim",
+        )
+        .with_parent_uri(legit_prior)
+        .with_root_uri(legit_prior);
+        assert!(!legit.is_self_referencing_reply());
+        assert!(!legit.has_forged_reply_collection());
+
+        let malformed = Interaction::new(
+            "did:plc:bot123",
+            "did:plc:victim456",
+            InteractionType::Mention,
+            own,
+            "bafyreitest",
+            "Hello",
+        )
+        .with_parent_uri("https://bsky.app/profile/did:plc:bot123/post/1")
+        .with_root_uri("at://did:plc:bot123/too/many/parts");
+        assert!(!malformed.is_self_referencing_reply());
+        assert!(!malformed.has_forged_reply_collection());
     }
 }

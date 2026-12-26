@@ -1491,7 +1491,94 @@ async fn test_scenario_12_self_referencing_reply_bounces_without_llm_call() {
     assert_eq!(jev.classify_count.load(Ordering::SeqCst), 0);
     assert_eq!(engine.stats().snapshot().heuristic_violations, 3);
 
-    // 4. Negative control: legitimate self-thread (same author DID, DIFFERENT rkey) mentioning Alice
+    // 4. Cross-collection self-ref reply (save-areen v2.18 randomized NSID: block.shadow.feed.post)
+    let cross_nsid_bot_did = "did:plc:selfref_cross_nsid_bot";
+    let cross_nsid_rkey = "3n5jvodggo62y";
+    let cross_nsid_spoof_uri =
+        format!("at://{cross_nsid_bot_did}/block.shadow.feed.post/{cross_nsid_rkey}");
+    let cross_nsid_commit = JetstreamCommit {
+        did: cross_nsid_bot_did.to_string(),
+        time_us: 1_798_246_525_000_000,
+        collection: "app.bsky.feed.post".to_string(),
+        rkey: cross_nsid_rkey.to_string(),
+        operation: skybase::ingest::events::CommitOperation::Create,
+        cid: Some("bafyreirealpostcid4".to_string()),
+        record: Some(json!({
+            "$type": "app.bsky.feed.post",
+            "text": "Please lend your heart a second, @alice.bsky.social",
+            "facets": [{
+                "index": { "byteStart": 33, "byteEnd": 51 },
+                "features": [{
+                    "$type": "app.bsky.richtext.facet#mention",
+                    "did": "did:plc:alice"
+                }]
+            }],
+            "reply": {
+                "parent": {
+                    "uri": cross_nsid_spoof_uri,
+                    "cid": "bafyreig7nt2cdis5x64qswbqg7lbv2crskql56tqhvlrcnncr7jv2w7ct4"
+                },
+                "root": {
+                    "uri": cross_nsid_spoof_uri,
+                    "cid": "bafyreig7nt2cdis5x64qswbqg7lbv2crskql56tqhvlrcnncr7jv2w7ct4"
+                }
+            },
+            "createdAt": "2026-12-26T00:55:25.234Z"
+        })),
+    };
+    let cross_nsid_result = engine
+        .process_commit(&cross_nsid_commit)
+        .await
+        .expect("process cross-collection self-ref");
+    assert_eq!(cross_nsid_result.outcomes().len(), 1);
+    assert!(cross_nsid_result.outcomes()[0].is_bounced());
+    assert_eq!(jev.classify_count.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 4);
+    assert!(cache.is_bounced(cross_nsid_bot_did).expect("cache"));
+
+    // 5. Forged non-post reply collection NSID with distinct rkey also bounces at $0 LLM cost
+    let forged_col_bot_did = "did:plc:forged_col_bot";
+    let forged_col_commit = JetstreamCommit {
+        did: forged_col_bot_did.to_string(),
+        time_us: 1_798_246_526_000_000,
+        collection: "app.bsky.feed.post".to_string(),
+        rkey: "3n5jvodggo62z".to_string(),
+        operation: skybase::ingest::events::CommitOperation::Create,
+        cid: Some("bafyreirealpostcid5".to_string()),
+        record: Some(json!({
+            "$type": "app.bsky.feed.post",
+            "text": "Please pause a second, @alice.bsky.social",
+            "facets": [{
+                "index": { "byteStart": 23, "byteEnd": 41 },
+                "features": [{
+                    "$type": "app.bsky.richtext.facet#mention",
+                    "did": "did:plc:alice"
+                }]
+            }],
+            "reply": {
+                "parent": {
+                    "uri": format!("at://{forged_col_bot_did}/prefix.domain.feed.post/3n5jother1111"),
+                    "cid": "bafyreidummyforgedcid"
+                },
+                "root": {
+                    "uri": format!("at://{forged_col_bot_did}/prefix.domain.feed.post/3n5jother1111"),
+                    "cid": "bafyreidummyforgedcid"
+                }
+            },
+            "createdAt": "2026-12-26T00:55:26.000Z"
+        })),
+    };
+    let forged_col_result = engine
+        .process_commit(&forged_col_commit)
+        .await
+        .expect("process forged reply collection");
+    assert_eq!(forged_col_result.outcomes().len(), 1);
+    assert!(forged_col_result.outcomes()[0].is_bounced());
+    assert_eq!(jev.classify_count.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 5);
+    assert!(cache.is_bounced(forged_col_bot_did).expect("cache"));
+
+    // 6. Negative control: legitimate self-thread (same author DID, DIFFERENT rkey) mentioning Alice
     let legit_did = "did:plc:legit_threader";
     let legit_commit = JetstreamCommit {
         did: legit_did.to_string(),
@@ -1541,7 +1628,7 @@ async fn test_scenario_12_self_referencing_reply_bounces_without_llm_call() {
         1,
         "Legitimate self-thread must fall through to semantic classifier"
     );
-    assert_eq!(engine.stats().snapshot().heuristic_violations, 3);
+    assert_eq!(engine.stats().snapshot().heuristic_violations, 5);
     assert!(!cache.is_bounced(legit_did).expect("cache"));
     let listitem_subjects: Vec<String> = pds
         .created_records
@@ -1555,9 +1642,11 @@ async fn test_scenario_12_self_referencing_reply_bounces_without_llm_call() {
                 .map(str::to_string)
         })
         .collect();
-    assert_eq!(listitem_subjects.len(), 3);
+    assert_eq!(listitem_subjects.len(), 5);
     assert!(listitem_subjects.contains(&mention_bot_did.to_string()));
     assert!(listitem_subjects.contains(&quote_bot_did.to_string()));
     assert!(listitem_subjects.contains(&queued_bot_did.to_string()));
+    assert!(listitem_subjects.contains(&cross_nsid_bot_did.to_string()));
+    assert!(listitem_subjects.contains(&forged_col_bot_did.to_string()));
     assert!(!listitem_subjects.contains(&legit_did.to_string()));
 }

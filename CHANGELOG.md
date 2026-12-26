@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.19] - 2026-12-25
+
+### Fixed
+
+- **Cross-Collection Self-Referencing & Forged Reply-Collection Detection (`src/matcher/interaction.rs`, `src/classifier/heuristic.rs`)**:
+  - Updated `Interaction::is_self_referencing_reply()` to parse AT-URIs and compare `(authority, rkey)` across collection NSIDs in addition to exact full-URI equality, closing an evasion bypass where mention-spam botnets spoofed static (`net.altx.feed.post`) or per-post randomized (`<word>.<word>.feed.post`) collection NSIDs in `reply.{parent,root}.uri` while pointing back to their own post `rkey`.
+  - Added `Interaction::has_forged_reply_collection()` and wired it into `HeuristicClassifier::evaluate()` (behind `check_structural_anomalies`) to deterministically reject syntactically valid AT-URI reply references targeting non-`app.bsky.feed.post` collections at zero LLM cost, while leaving legitimate `app.bsky.feed.post` threads, standalone posts, and empty/malformed references unaffected.
+
 ## [0.3.18] - 2026-12-25
 
 ### Added
