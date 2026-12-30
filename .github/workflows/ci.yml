@@ -209,6 +209,8 @@ jobs:
           tool: cargo-nextest,cargo-mutants
 
       - name: 7. Mutation Testing Smoke Test (cargo-mutants)
+        env:
+          NEXTEST_PROFILE: mutants
         # Reuses cached target/ in-place on lean-core unit tests (--no-default-features)
         # while covering 100% of mutants in src/time.rs and src/util.rs.
         run: cargo mutants --in-place --cargo-arg --no-default-features --cargo-arg --lib --file src/time.rs --file src/util.rs

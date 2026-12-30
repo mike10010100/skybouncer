@@ -15,3 +15,7 @@ fail-fast = true
 [[profile.default.overrides]]
 filter = 'test(/latency|benchmark/)'
 threads-required = "num-cpus"
+
+[profile.mutants]
+retries = 0
+fail-fast = true
