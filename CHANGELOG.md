@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.20] - 2026-12-29
+
+### Changed
+
+- **Nextest Mutation Profile (`.config/nextest.toml`, `.github/workflows/ci.yml`)**:
+  - Added `[profile.mutants]` (`retries = 0`, `fail-fast = true`) to `.config/nextest.toml` while preserving the `default` profile and latency benchmark thread overrides.
+  - Configured the CI `mutants-smoke` job with `NEXTEST_PROFILE=mutants` to skip retries on killed mutants.
+
 ## [0.3.19] - 2026-12-25
 
 ### Fixed
